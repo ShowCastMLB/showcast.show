@@ -1,0 +1,622 @@
+import { useState, useMemo, useEffect, useRef } from 'react';
+import { useLocation } from 'wouter';
+import badgeBronze  from '@/assets/badge-bronze.png';
+import badgeSilver  from '@/assets/badge-silver.webp';
+import badgeGold    from '@/assets/badge-gold.png';
+import badgeDiamond from '@/assets/badge-diamond.webp';
+import {
+  CheckCircle2, XCircle, Clock, TrendingUp,
+  ArrowLeft, Search, RefreshCw,
+} from 'lucide-react';
+import { HamburgerMenu } from '@/components/HamburgerMenu';
+import { Input } from '@/components/ui/input';
+import {
+  Select, SelectContent, SelectItem, SelectTrigger, SelectValue,
+} from '@/components/ui/select';
+import { cn } from '@/lib/utils';
+import { useQuery } from '@tanstack/react-query';
+
+// ── API types ─────────────────────────────────────────────────────────────────
+interface AccuracyPrediction {
+  uuid:            string;
+  name:            string;
+  team:            string;
+  teamShort:       string;
+  position:        string;
+  rarity:          string;
+  imgSm:           string;
+  preRuOvr:        number;
+  predictedChange: number;
+  predictedOvr:    number;
+  confidence:      string;
+  actualOvr:       number | null;
+  actualChange:    number | null;
+  hit:             boolean | null;
+}
+
+interface AccuracyMetrics {
+  totalCalls:        number;
+  correctDirection:  number;
+  directionAccuracy: number;
+  upgradesCalled:    number;
+  upgradesCorrect:   number;
+  upgradeAccuracy:   number;
+  downgradesCalled:  number;
+  downgradesCorrect: number;
+  downgradeAccuracy: number;
+  exactMatches:      number;
+  exactMatchRate:    number;
+}
+
+interface AccuracyResponse {
+  ruDate:       string;
+  ruNumber:     number;
+  availableRus: number[];
+  status:       'pending' | 'scored';
+  predictions:  AccuracyPrediction[];
+  metrics:      AccuracyMetrics | null;
+}
+
+async function fetchAccuracy(ru: number): Promise<AccuracyResponse> {
+  const res = await fetch(`/api/investment/accuracy?ru=${ru}`);
+  if (!res.ok) throw new Error('Failed to load accuracy data');
+  return res.json();
+}
+
+// ── Rarity ring ───────────────────────────────────────────────────────────────
+const RARITY_RING: Record<string, string> = {
+  diamond:      'ring-sky-400/40',
+  gold:         'ring-amber-400/40',
+  silver:       'ring-slate-400/30',
+  bronze:       'ring-orange-400/30',
+  'red diamond':'ring-red-400/40',
+  common:       'ring-white/10',
+};
+
+// ── Tier card ─────────────────────────────────────────────────────────────────
+interface TierStat { correct: number; total: number }
+
+// Maps rarity name → imported asset (bundled by Vite, loads instantly)
+const BADGE_IMG: Record<string, string> = {
+  bronze:     badgeBronze,
+  silver:     badgeSilver,
+  gold:       badgeGold,
+  diamond:    badgeDiamond,
+  'diamond+': badgeDiamond,
+};
+
+function RarityBadge({ rarity, size = 28 }: { rarity: string; size?: number }) {
+  const src = BADGE_IMG[rarity.toLowerCase()];
+  if (!src) return null;
+  return (
+    <img
+      src={src}
+      alt={rarity}
+      style={{ width: size, height: size }}
+      className="object-contain drop-shadow-md"
+    />
+  );
+}
+
+function TierCard({
+  from, fromRarity, to, toRarity, stat, accent, isActive, onClick,
+}: {
+  from: string;
+  fromRarity: string;
+  to: string;
+  toRarity: string;
+  stat: TierStat;
+  accent: string;
+  isActive?: boolean;
+  onClick?: () => void;
+}) {
+  const pct = stat.total > 0 ? Math.round((stat.correct / stat.total) * 100) : null;
+  const accentMap: Record<string, { bar: string; text: string; bg: string; border: string; activeBorder: string; activeBg: string }> = {
+    amber:  { bar: 'bg-amber-400',  text: 'text-amber-300',  bg: 'bg-amber-400/8',  border: 'border-amber-400/20', activeBorder: 'border-amber-400/70', activeBg: 'bg-amber-400/15' },
+    blue:   { bar: 'bg-sky-400',    text: 'text-sky-300',    bg: 'bg-sky-400/8',    border: 'border-sky-400/20',   activeBorder: 'border-sky-400/70',   activeBg: 'bg-sky-400/15'   },
+    slate:  { bar: 'bg-slate-300',  text: 'text-slate-300',  bg: 'bg-slate-400/8',  border: 'border-slate-400/15', activeBorder: 'border-slate-300/60', activeBg: 'bg-slate-400/15' },
+    orange: { bar: 'bg-orange-400', text: 'text-orange-300', bg: 'bg-orange-400/8', border: 'border-orange-400/20', activeBorder: 'border-orange-400/70', activeBg: 'bg-orange-400/15'},
+  };
+  const c = accentMap[accent] ?? accentMap.slate;
+
+  return (
+    <button
+      type="button"
+      onClick={onClick}
+      className={cn(
+        'flex flex-col gap-2.5 rounded-xl border p-3.5 text-left w-full transition-all duration-200',
+        'hover:brightness-110 active:scale-[0.97] cursor-pointer select-none',
+        isActive ? [c.activeBg, c.activeBorder, 'ring-1', `ring-white/10`] : [c.bg, c.border],
+      )}
+    >
+      {/* Badge row: FROM → TO */}
+      <div className="flex items-center justify-between">
+        <div className="flex items-center gap-1.5">
+          <RarityBadge rarity={fromRarity} size={22} />
+          <svg className="h-2.5 w-2.5 shrink-0 text-white/30" viewBox="0 0 16 16" fill="currentColor">
+            <path d="M8.293 1.293a1 1 0 011.414 0l6 6a1 1 0 010 1.414l-6 6a1 1 0 01-1.414-1.414L13.086 9H1a1 1 0 010-2h12.086L8.293 2.707a1 1 0 010-1.414z"/>
+          </svg>
+          <RarityBadge rarity={toRarity} size={22} />
+        </div>
+        {isActive && (
+          <span className={cn('text-[8px] font-bold uppercase tracking-wider px-1.5 py-0.5 rounded-full', c.text, 'bg-white/10')}>
+            filtered
+          </span>
+        )}
+      </div>
+
+      {/* Label row */}
+      <div className="flex items-center gap-1">
+        <span className={cn('text-[9px] font-black uppercase tracking-wider leading-none', c.text)}>{from}</span>
+        <span className="text-[9px] text-white/25">→</span>
+        <span className={cn('text-[9px] font-black uppercase tracking-wider leading-none', c.text)}>{to}</span>
+      </div>
+
+      {/* Percentage */}
+      <div>
+        {pct !== null ? (
+          <span className="text-2xl font-black text-white tabular-nums leading-none">{pct}%</span>
+        ) : (
+          <span className="text-2xl font-black text-white/20 leading-none">—</span>
+        )}
+      </div>
+
+      {/* Progress bar */}
+      {stat.total > 0 && (
+        <div className="h-[3px] w-full overflow-hidden rounded-full bg-white/[0.06]">
+          <div
+            className={cn('h-full rounded-full transition-all duration-700', c.bar)}
+            style={{ width: `${pct ?? 0}%` }}
+          />
+        </div>
+      )}
+
+      {/* Count + tap hint */}
+      <div className="flex items-center justify-between">
+        <p className="text-[10px] text-white/35 tabular-nums">
+          {stat.total > 0
+            ? <>{stat.correct} correct · {stat.total} predicted</>
+            : <span className="text-white/20">no predictions</span>
+          }
+        </p>
+        {!isActive && stat.total > 0 && (
+          <span className="text-[8px] text-white/20 italic">tap to filter</span>
+        )}
+      </div>
+    </button>
+  );
+}
+
+// ── Prediction row ─────────────────────────────────────────────────────────────
+function PredRow({ p }: { p: AccuracyPrediction }) {
+  const ring    = RARITY_RING[p.rarity] ?? RARITY_RING.common;
+  const pending = p.actualOvr === null;
+  const sign    = (n: number) => n > 0 ? `+${n}` : `${n}`;
+
+  return (
+    <div className={cn(
+      'flex items-center gap-3 rounded-xl px-3 py-2.5 transition-colors',
+      pending ? 'bg-white/[0.025]' :
+      p.hit   ? 'bg-emerald-500/[0.07]' : 'bg-red-500/[0.06]',
+    )}>
+
+      {/* Card image */}
+      <div className={cn(
+        'relative h-14 w-[2.375rem] flex-shrink-0 overflow-hidden rounded-md ring-1',
+        ring,
+      )}>
+        {p.imgSm ? (
+          <img src={p.imgSm} alt={p.name} className="h-full w-full object-contain" />
+        ) : (
+          <div className="h-full w-full bg-white/[0.04]" />
+        )}
+      </div>
+
+      {/* Name / team / position */}
+      <div className="min-w-0 flex-1">
+        <p className="truncate text-sm font-semibold text-white leading-tight">{p.name}</p>
+        <p className="text-[11px] text-white/40 leading-tight">{p.teamShort} · {p.position}</p>
+      </div>
+
+      {/* Predicted */}
+      <div className="text-right shrink-0">
+        <p className="text-[10px] text-white/35 mb-0.5">Predicted</p>
+        <p className={cn(
+          'text-sm font-bold tabular-nums leading-tight',
+          p.predictedChange > 0 ? 'text-emerald-400' : 'text-white/35',
+        )}>
+          {p.predictedChange > 0 ? `+${p.predictedChange}` : '–'}
+        </p>
+        <p className="text-[10px] text-white/25 tabular-nums leading-tight">
+          {p.preRuOvr}→{p.predictedOvr}
+        </p>
+      </div>
+
+      {/* Actual */}
+      <div className="w-16 text-right shrink-0">
+        <p className="text-[10px] text-white/35 mb-0.5">Actual</p>
+        {pending ? (
+          <p className="text-sm text-white/20 leading-tight">—</p>
+        ) : (
+          <>
+            <p className={cn(
+              'text-sm font-bold tabular-nums leading-tight',
+              (p.actualChange ?? 0) > 0 ? 'text-emerald-400' :
+              (p.actualChange ?? 0) < 0 ? 'text-red-400' : 'text-white/35',
+            )}>
+              {(p.actualChange ?? 0) !== 0 ? sign(p.actualChange!) : 'NC'}
+            </p>
+            <p className="text-[10px] text-white/25 tabular-nums leading-tight">
+              {p.preRuOvr}→{p.actualOvr}
+            </p>
+          </>
+        )}
+      </div>
+
+      {/* Hit badge */}
+      <div className="w-5 flex-shrink-0 flex items-center justify-center">
+        {pending ? (
+          <Clock className="h-4 w-4 text-white/15" />
+        ) : p.hit ? (
+          <CheckCircle2 className="h-4 w-4 text-emerald-400" />
+        ) : (
+          <XCircle className="h-4 w-4 text-red-400/50" />
+        )}
+      </div>
+    </div>
+  );
+}
+
+// ── Page ──────────────────────────────────────────────────────────────────────
+export function Accuracy() {
+  const [, navigate] = useLocation();
+
+  const [selectedRu, setSelectedRu] = useState<number | null>(null);
+  const activeRu = selectedRu ?? 3;
+
+  const { data, isLoading, error, dataUpdatedAt } = useQuery<AccuracyResponse>({
+    queryKey: ['accuracy', activeRu],
+    queryFn: () => fetchAccuracy(activeRu),
+    staleTime: 60_000,
+    refetchInterval: 2 * 60 * 1000,
+    refetchIntervalInBackground: true,
+  });
+
+  useEffect(() => {
+    if (data && selectedRu === null) setSelectedRu(data.ruNumber);
+  }, [data, selectedRu]);
+
+  const availableRus = data?.availableRus ?? [3];
+  const scored       = data?.status === 'scored';
+  const metrics      = data?.metrics ?? null;
+  const allPreds     = data?.predictions ?? [];
+
+  // ── Tier accuracy breakdown — only cards predicted to CROSS a rarity boundary
+  // The Show rarity thresholds:
+  //   Bronze 65–74 → Silver at 75 | Silver 75–79 → Gold at 80 | Gold 80–84 → Diamond at 85
+  //   Diamond 85+ → going even higher within Diamond
+  type TierKey = 'dUp' | 'gToD' | 'sToG' | 'bToS';
+
+  // Each entry: [preOvrLo, preOvrHi, predictedOvrMinToQualify]
+  const TIER_DEF: Record<TierKey, [number, number, number]> = {
+    dUp:  [85, 99, 86],   // Diamond already, predicted to go higher
+    gToD: [80, 84, 85],   // Gold predicted to cross into Diamond
+    sToG: [75, 79, 80],   // Silver predicted to cross into Gold
+    bToS: [65, 74, 75],   // Bronze predicted to cross into Silver
+  };
+
+  const tierStats = useMemo(() => {
+    // Only count cards where we explicitly called an upgrade AND predicted a boundary cross
+    const slice = (lo: number, hi: number, minPred: number): TierStat => {
+      const v = allPreds.filter(
+        p => p.predictedChange > 0 && p.preRuOvr >= lo && p.preRuOvr <= hi && p.predictedOvr >= minPred,
+      );
+      return { correct: v.filter(p => p.hit === true).length, total: v.length };
+    };
+    return {
+      dUp:  slice(...TIER_DEF.dUp),
+      gToD: slice(...TIER_DEF.gToD),
+      sToG: slice(...TIER_DEF.sToG),
+      bToS: slice(...TIER_DEF.bToS),
+    };
+  }, [allPreds]);
+
+  // ── Tier filter (click a tile → show those specific boundary-crossing predictions)
+  const [tierFilter, setTierFilter] = useState<TierKey | null>(null);
+  const toggleTier = (key: TierKey) =>
+    setTierFilter(prev => (prev === key ? null : key));
+
+  // ── Search ────────────────────────────────────────────────────────────────
+  const [searchInput, setSearchInput] = useState('');
+  const [searchQ, setSearchQ] = useState('');
+
+  const searchTimer = useRef<ReturnType<typeof setTimeout>>();
+  useEffect(() => {
+    clearTimeout(searchTimer.current);
+    searchTimer.current = setTimeout(() => setSearchQ(searchInput.trim().toLowerCase()), 150);
+    return () => clearTimeout(searchTimer.current);
+  }, [searchInput]);
+
+  // Only upgrades in the list
+  const upgradePreds = useMemo(
+    () => allPreds.filter(p => p.predictedChange > 0),
+    [allPreds],
+  );
+
+  const matches = (p: AccuracyPrediction, q: string) =>
+    p.name.toLowerCase().includes(q) ||
+    p.team.toLowerCase().includes(q) ||
+    p.teamShort.toLowerCase().includes(q) ||
+    p.position.toLowerCase().includes(q);
+
+  const visible = useMemo(() => {
+    let list = upgradePreds;
+    // Filter by starting OVR tier — shows ALL predicted upgrades from that tier,
+    // hits and misses alike, so the user can see every projection in that group.
+    if (tierFilter) {
+      const [lo, hi, minPred] = TIER_DEF[tierFilter];
+      list = list.filter(p => p.preRuOvr >= lo && p.preRuOvr <= hi && p.predictedOvr >= minPred);
+    }
+    if (!searchQ) return list;
+    return list.filter(p => matches(p, searchQ));
+  }, [upgradePreds, searchQ, tierFilter, TIER_DEF]);
+
+  // Cards that actually crossed the boundary but the model didn't call it —
+  // includes both flat/down predictions (pure miss) AND upgrades where the
+  // model underestimated (e.g. predicted Gold→Gold but player hit Diamond).
+  // Shown only when a tier tile is active and data is scored.
+  const missedCalls = useMemo(() => {
+    if (!tierFilter || !scored) return [];
+    const [lo, hi, minActual] = TIER_DEF[tierFilter];
+    return allPreds.filter(p =>
+      // Actually crossed the boundary
+      p.preRuOvr >= lo && p.preRuOvr <= hi &&
+      p.actualOvr !== null && p.actualOvr >= minActual && (p.actualChange ?? 0) > 0 &&
+      // But didn't predict the crossing (flat/down OR predicted short of boundary)
+      (p.predictedChange <= 0 || p.predictedOvr < minActual),
+    );
+  }, [tierFilter, scored, allPreds, TIER_DEF]);
+
+  // Headline = rarity-boundary-crossing accuracy (the investment-relevant number)
+  const boundaryCorrect = tierStats.dUp.correct + tierStats.gToD.correct + tierStats.sToG.correct + tierStats.bToS.correct;
+  const boundaryTotal   = tierStats.dUp.total   + tierStats.gToD.total   + tierStats.sToG.total   + tierStats.bToS.total;
+  const headlinePct = scored && boundaryTotal > 0 ? Math.round((boundaryCorrect / boundaryTotal) * 100) : null;
+
+  // Badge date: short format like "JUL 16, 2026"
+  const badgeDate = data?.ruDate
+    ? new Date(data.ruDate + 'T12:00:00').toLocaleDateString('en-US', {
+        month: 'short', day: 'numeric', year: 'numeric',
+      }).toUpperCase()
+    : null;
+
+  const lastUpdated = dataUpdatedAt
+    ? new Date(dataUpdatedAt).toLocaleTimeString('en-US', { hour: 'numeric', minute: '2-digit' })
+    : null;
+
+  return (
+    <div className="min-h-screen overflow-x-hidden bg-[#04060d] text-white">
+
+      {/* ── Nav ── */}
+      <nav className="sticky top-0 z-40 border-b border-white/[0.05] bg-[#04060d]/85 backdrop-blur-xl">
+        <div className="flex h-16 w-full items-center justify-between gap-4 px-5">
+          <HamburgerMenu />
+          <button
+            onClick={() => navigate('/')}
+            className="inline-flex items-center gap-1 rounded-lg px-3 py-2 text-sm text-white/50 transition-colors hover:text-white"
+          >
+            <ArrowLeft className="h-3.5 w-3.5" /> Home
+          </button>
+        </div>
+      </nav>
+
+      <div className="mx-auto max-w-3xl px-4 py-10">
+
+        {/* ── Header ── */}
+        <div className="mb-8 flex flex-col items-center text-center">
+
+          {/* Clean sports-style badge — no glow, no AI purple */}
+          <div className="mb-4 inline-flex items-center gap-2 rounded-full border border-white/[0.12] bg-white/[0.04] px-4 py-1.5">
+            <span className="text-[11px] font-black tracking-widest text-white/90">
+              RU{activeRu}
+            </span>
+            {badgeDate && (
+              <>
+                <span className="h-3 w-px bg-white/20" />
+                <span className="text-[11px] font-medium tracking-wider text-white/50">
+                  {badgeDate}
+                </span>
+              </>
+            )}
+          </div>
+
+          <h1 className="text-3xl font-black tracking-tight text-white sm:text-4xl">
+            Track Record
+          </h1>
+          <p className="mt-2 max-w-xs text-sm text-white/40">
+            Predictions locked before each RU drops — scored against official results.
+          </p>
+        </div>
+
+        {/* ── Controls ── */}
+        <div className="mb-6 flex flex-wrap items-center justify-between gap-3">
+          <Select
+            value={String(activeRu)}
+            onValueChange={(v) => setSelectedRu(Number(v))}
+          >
+            <SelectTrigger className="h-9 w-[190px] border-white/10 bg-white/[0.03] text-sm">
+              <SelectValue />
+            </SelectTrigger>
+            <SelectContent>
+              {availableRus.map((ru) => (
+                <SelectItem key={ru} value={String(ru)}>
+                  Roster Update {ru}
+                </SelectItem>
+              ))}
+            </SelectContent>
+          </Select>
+
+          {lastUpdated && (
+            <span className="flex items-center gap-1.5 text-xs text-white/30">
+              <RefreshCw className="h-3 w-3 text-emerald-400/60" />
+              Updated {lastUpdated} · auto-refreshing
+            </span>
+          )}
+        </div>
+
+        {/* ── Score section ── */}
+        {isLoading ? (
+          <div className="flex h-48 items-center justify-center">
+            <div className="h-8 w-8 animate-spin rounded-full border-2 border-white/10 border-t-white/60" />
+          </div>
+        ) : error ? (
+          <p className="text-center text-sm text-red-400">Could not load accuracy data.</p>
+        ) : !scored ? (
+          /* ── Pending state ── */
+          <div className="mb-6 rounded-2xl border border-white/[0.06] bg-white/[0.025] px-6 py-10 text-center">
+            <Clock className="mx-auto mb-3 h-10 w-10 text-white/20" />
+            <h2 className="text-lg font-bold text-white">Predictions Locked In</h2>
+            <p className="mt-2 max-w-xs mx-auto text-sm text-white/40">
+              {upgradePreds.length} predictions sealed. Scores populate once live card data refreshes post-RU.
+            </p>
+            <div className="mt-5 inline-flex items-center gap-2 rounded-lg border border-white/10 bg-white/[0.04] px-4 py-2 text-xs font-semibold text-white/50">
+              <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-white/40" />
+              Waiting for RU{activeRu} official results
+            </div>
+          </div>
+        ) : (
+          /* ── Scored state ── */
+          <div className="mb-6 rounded-2xl border border-white/[0.06] bg-white/[0.025] px-6 py-8 space-y-7">
+
+            {/* Headline number */}
+            <div className="text-center">
+              <div className="text-[4rem] font-black leading-none tracking-tight text-white">
+                {headlinePct}%
+              </div>
+              <div className="mt-2 text-sm font-semibold uppercase tracking-widest text-white/40">
+                Upgrade Accuracy
+              </div>
+              <div className="mt-1 text-xs text-white/25">
+                {boundaryCorrect} of {boundaryTotal} rarity-crossing calls correct
+              </div>
+            </div>
+
+            {/* Divider */}
+            <div className="border-t border-white/[0.05]" />
+
+            {/* Tier breakdown */}
+            <div>
+              <p className="mb-3 text-[11px] font-bold uppercase tracking-widest text-white/30">
+                Accuracy by Tier
+              </p>
+              <div className="grid grid-cols-2 gap-3 sm:grid-cols-4">
+                <TierCard from="Diamond" fromRarity="diamond"  to="Diamond+" toRarity="diamond+" stat={tierStats.dUp}  accent="blue"   isActive={tierFilter === 'dUp'}  onClick={() => toggleTier('dUp')}  />
+                <TierCard from="Gold"    fromRarity="gold"     to="Diamond"  toRarity="diamond"  stat={tierStats.gToD} accent="amber"  isActive={tierFilter === 'gToD'} onClick={() => toggleTier('gToD')} />
+                <TierCard from="Silver"  fromRarity="silver"   to="Gold"     toRarity="gold"     stat={tierStats.sToG} accent="slate"  isActive={tierFilter === 'sToG'} onClick={() => toggleTier('sToG')} />
+                <TierCard from="Bronze"  fromRarity="bronze"   to="Silver"   toRarity="silver"   stat={tierStats.bToS} accent="orange" isActive={tierFilter === 'bToS'} onClick={() => toggleTier('bToS')} />
+              </div>
+            </div>
+
+            {/* Exact OVR note */}
+            <div className="flex items-center justify-between rounded-xl border border-white/[0.05] bg-white/[0.02] px-4 py-3">
+              <span className="text-xs text-white/40">Exact OVR matches</span>
+              <span className="text-sm font-black text-white tabular-nums">
+                {metrics!.exactMatches}
+                <span className="text-xs font-normal text-white/30 ml-1">/ {metrics!.totalCalls} calls</span>
+              </span>
+            </div>
+
+          </div>
+        )}
+
+        {/* ── Search bar ── */}
+        {upgradePreds.length > 0 && (
+          <div className="mb-4 space-y-2">
+            {/* Active tier filter pill */}
+            {tierFilter && (
+              <div className="flex items-center gap-2">
+                <span className="text-xs text-white/40">Showing:</span>
+                <span className="text-xs font-semibold text-white/70">
+                  {{dUp:'Diamond → Diamond+', gToD:'Gold → Diamond', sToG:'Silver → Gold', bToS:'Bronze → Silver'}[tierFilter]}
+                </span>
+                <button
+                  onClick={() => setTierFilter(null)}
+                  className="ml-auto text-[10px] text-white/35 hover:text-white/70 underline underline-offset-2 transition-colors"
+                >
+                  Clear filter
+                </button>
+              </div>
+            )}
+            <div className="relative">
+              <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-white/30" />
+              <Input
+                value={searchInput}
+                onChange={(e) => setSearchInput(e.target.value)}
+                placeholder="Search player, team, position…"
+                className="h-9 border-white/10 bg-white/[0.03] pl-8 text-sm placeholder:text-white/30 focus-visible:ring-white/20"
+              />
+            </div>
+            {searchQ && (
+              <p className="text-xs text-white/35">
+                {visible.length} result{visible.length !== 1 ? 's' : ''} for "{searchQ}"
+              </p>
+            )}
+          </div>
+        )}
+
+        {/* ── Upgrades list ── */}
+        {visible.length > 0 ? (
+          <div>
+            <div className="mb-3 flex items-center gap-2">
+              <TrendingUp className="h-4 w-4 text-emerald-400" />
+              <h3 className="text-sm font-bold uppercase tracking-wider text-white/50">
+                Predicted Upgrades ({visible.length}
+                {tierFilter && <span className="font-normal text-white/30"> in tier</span>}
+                )
+              </h3>
+            </div>
+            <div className="space-y-1">
+              {visible.map(p => <PredRow key={p.uuid} p={p} />)}
+            </div>
+          </div>
+        ) : (searchQ || tierFilter) ? (
+          <div className="flex flex-col items-center gap-2 py-12 text-center">
+            <Search className="h-8 w-8 text-white/15" />
+            <p className="text-sm text-white/40">
+              {searchQ ? `No results for "${searchQ}"` : 'No predictions in this tier'}
+            </p>
+            <button
+              onClick={() => { setSearchInput(''); setTierFilter(null); }}
+              className="mt-1 text-xs text-white/50 hover:text-white"
+            >
+              Clear filters
+            </button>
+          </div>
+        ) : null}
+
+        {/* ── Missed calls (tier filter active, scored) ── */}
+        {(() => {
+          const filtered = searchQ ? missedCalls.filter(p => matches(p, searchQ)) : missedCalls;
+          if (filtered.length === 0) return null;
+          return (
+            <div className="mt-4">
+              <div className="mb-3 flex items-center gap-2">
+                <XCircle className="h-4 w-4 text-orange-400/70" />
+                <h3 className="text-sm font-bold uppercase tracking-wider text-white/40">
+                  Missed Calls — crossed but not predicted ({filtered.length})
+                </h3>
+              </div>
+              <div className="space-y-1 opacity-75">
+                {filtered.map(p => <PredRow key={p.uuid} p={p} />)}
+              </div>
+            </div>
+          );
+        })()}
+
+        {/* ── Footer ── */}
+        <p className="mt-10 text-center text-[11px] text-white/20">
+          Predictions generated by Showcast's model using MLB stats data. For entertainment purposes.
+        </p>
+      </div>
+    </div>
+  );
+}

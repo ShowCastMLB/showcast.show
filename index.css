@@ -1,0 +1,94 @@
+import { createContext, useContext, useState, useEffect, useCallback, type ReactNode } from 'react';
+
+export interface AuthUser {
+  id: string;
+  email: string;
+  name: string;
+  role: 'user' | 'admin';
+  createdAt?: string;
+}
+
+interface AuthState {
+  user: AuthUser | null;
+  token: string | null;
+  loading: boolean;
+}
+
+interface AuthContextValue extends AuthState {
+  login: (email: string, password: string) => Promise<void>;
+  register: (email: string, password: string, name?: string) => Promise<void>;
+  logout: () => void;
+  forgotPassword: (email: string) => Promise<void>;
+  resetPassword: (token: string, password: string) => Promise<void>;
+}
+
+const AuthContext = createContext<AuthContextValue | null>(null);
+
+const TOKEN_KEY = 'ru_auth_token';
+
+const BASE = import.meta.env.BASE_URL.replace(/\/$/, '');
+const API = `${BASE.replace(/\/[^/]+$/, '')}/api/auth`;
+
+async function apiFetch(path: string, options: RequestInit = {}): Promise<Response> {
+  return fetch(`${API}${path}`, {
+    headers: { 'Content-Type': 'application/json', ...((options as any).headers ?? {}) },
+    ...options,
+  });
+}
+
+export function AuthProvider({ children }: { children: ReactNode }) {
+  const [state, setState] = useState<AuthState>({ user: null, token: null, loading: true });
+
+  // Restore session from localStorage
+  useEffect(() => {
+    const token = localStorage.getItem(TOKEN_KEY);
+    if (!token) { setState({ user: null, token: null, loading: false }); return; }
+    apiFetch('/me', { headers: { Authorization: `Bearer ${token}` } })
+      .then((r) => (r.ok ? r.json() : null))
+      .then((user) => setState({ user: user ?? null, token: user ? token : null, loading: false }))
+      .catch(() => setState({ user: null, token: null, loading: false }));
+  }, []);
+
+  const login = useCallback(async (email: string, password: string) => {
+    const res = await apiFetch('/login', { method: 'POST', body: JSON.stringify({ email, password }) });
+    if (!res.ok) { const e = await res.json().catch(() => ({})); throw new Error(e.error ?? 'Login failed'); }
+    const { token, user } = await res.json();
+    localStorage.setItem(TOKEN_KEY, token);
+    setState({ user, token, loading: false });
+  }, []);
+
+  const register = useCallback(async (email: string, password: string, name?: string) => {
+    const res = await apiFetch('/register', { method: 'POST', body: JSON.stringify({ email, password, name }) });
+    if (!res.ok) { const e = await res.json().catch(() => ({})); throw new Error(e.error ?? 'Registration failed'); }
+    const { token, user } = await res.json();
+    localStorage.setItem(TOKEN_KEY, token);
+    setState({ user, token, loading: false });
+  }, []);
+
+  const logout = useCallback(() => {
+    localStorage.removeItem(TOKEN_KEY);
+    setState({ user: null, token: null, loading: false });
+    apiFetch('/logout', { method: 'POST' }).catch(() => {});
+  }, []);
+
+  const forgotPassword = useCallback(async (email: string) => {
+    const res = await apiFetch('/forgot-password', { method: 'POST', body: JSON.stringify({ email }) });
+    if (!res.ok) { const e = await res.json().catch(() => ({})); throw new Error(e.error ?? 'Failed to send reset link'); }
+  }, []);
+
+  const resetPassword = useCallback(async (token: string, password: string) => {
+    const res = await apiFetch('/reset-password', { method: 'POST', body: JSON.stringify({ token, password }) });
+    if (!res.ok) { const e = await res.json().catch(() => ({})); throw new Error(e.error ?? 'Password reset failed'); }
+    const { token: authToken, user } = await res.json();
+    localStorage.setItem(TOKEN_KEY, authToken);
+    setState({ user, token: authToken, loading: false });
+  }, []);
+
+  return <AuthContext.Provider value={{ ...state, login, register, logout, forgotPassword, resetPassword }}>{children}</AuthContext.Provider>;
+}
+
+export function useAuth() {
+  const ctx = useContext(AuthContext);
+  if (!ctx) throw new Error('useAuth must be used within AuthProvider');
+  return ctx;
+}

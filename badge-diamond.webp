@@ -1,0 +1,962 @@
+/**
+ * Investment Profit Tracker
+ * • Stub profit counter (cumulative, clearly marked as profit not account balance)
+ * • RU tab history — current RU editable, past RUs read-only
+ * • Projected P&L per holding
+ * • Swipe left/right to delete
+ */
+import {
+  useState, useMemo, useRef, useEffect, useCallback, useLayoutEffect,
+} from 'react';
+import { useLocation } from 'wouter';
+import {
+  ArrowLeft, Plus, X, TrendingUp, TrendingDown, Search, ChevronDown,
+  Loader2, Check, RotateCcw, Minus, DollarSign, Trash2, Info, Pencil, Clock,
+} from 'lucide-react';
+import { useAuth } from '@/contexts/AuthContext';
+import { useAccess } from '@/hooks/useAccess';
+import { useListRuCards } from '@workspace/api-client-react';
+import type { RuCardSummary } from '@workspace/api-client-react';
+import { UpgradeModal } from '@/components/UpgradeModal';
+import { cn } from '@/lib/utils';
+import stubsImg from '@/assets/stubs.png';
+
+// ── Quick Sell ────────────────────────────────────────────────────────────────
+const QS_D: Record<number, number> = { 85:3000,86:3750,87:4500,88:5500,89:7000,90:8000,91:9000 };
+const QS_G: Record<number, number> = { 80:400,81:600,82:900,83:1200,84:1500 };
+const QS_S: Record<number, number> = { 75:50,76:75,77:100,78:125,79:150 };
+function quickSell(ovr: number): number {
+  const o = Math.round(ovr);
+  if (o >= 92) return 10000;
+  if (o >= 85) return QS_D[o] ?? 10000;
+  if (o >= 80) return QS_G[o] ?? 400;
+  if (o >= 75) return QS_S[o] ?? 50;
+  if (o >= 65) return 25;
+  return 5;
+}
+function fmt(n: number) { return n.toLocaleString(); }
+function fmtSigned(n: number) { return (n >= 0 ? '+' : '') + n.toLocaleString(); }
+function fmtPct(n: number) { return (n >= 0 ? '+' : '') + n.toFixed(1) + '%'; }
+
+// ── Types ─────────────────────────────────────────────────────────────────────
+interface TrackerInvestment {
+  id: string; cardUuid: string; cardName: string; cardOvr: number;
+  cardRarity: string; cardImg: string | null; qty: number; buyPrice: number;
+  totalCost: number; ruNumber: number; createdAt: string;
+  currentOvr: number; currentQs: number;
+  projectedOvr: number; likelyChange: number; projectedQs: number;
+  projectedProfit: number; projectedRoiPct: number;
+  sellPrice: number | null; soldAt: string | null;
+  totalRevenue: number | null; profit: number | null; roiPct: number | null;
+  cardFound: boolean; holdNextRu: boolean;
+}
+
+// ── Rarity ────────────────────────────────────────────────────────────────────
+const RP: Record<string, string> = {
+  diamond: 'bg-sky-500/15 text-sky-300 border-sky-400/25',
+  gold:    'bg-amber-500/15 text-amber-300 border-amber-400/25',
+  silver:  'bg-white/10 text-white/55 border-white/15',
+  bronze:  'bg-orange-700/15 text-orange-400 border-orange-600/20',
+  common:  'bg-white/[0.05] text-white/35 border-white/10',
+};
+function rs(r: string) { return RP[r.toLowerCase()] ?? RP.common; }
+
+// ── Card thumbnail (full portrait) ────────────────────────────────────────────
+function CardThumb({ src, alt, size='md' }: { src: string|null; alt: string; size?: 'sm'|'md' }) {
+  const cls = size === 'md' ? 'w-14 h-[4.75rem]' : 'w-9 h-[3.1rem]';
+  return (
+    <div className={cn(cls, 'flex-shrink-0 overflow-hidden rounded-lg bg-black/30')}>
+      {src
+        ? <img src={src} alt={alt} className="h-full w-full object-contain" />
+        : <div className="flex h-full items-center justify-center"><DollarSign className="h-4 w-4 text-white/15" /></div>}
+    </div>
+  );
+}
+
+// ── Swipe-to-delete ───────────────────────────────────────────────────────────
+function useSwipeDelete(onDelete: () => void, threshold = 88) {
+  const [tx, setTx] = useState(0);
+  const [trans, setTrans] = useState(false);
+  const sx = useRef<number|null>(null);
+  const sy = useRef<number|null>(null);
+  const tracking = useRef(false);
+  const curTx = useRef(0);
+  useLayoutEffect(() => { curTx.current = tx; }, [tx]);
+
+  const onTouchStart = useCallback((e: React.TouchEvent) => {
+    sx.current = e.touches[0].clientX; sy.current = e.touches[0].clientY;
+    tracking.current = false; setTrans(false);
+  }, []);
+  const onTouchMove = useCallback((e: React.TouchEvent) => {
+    if (sx.current === null) return;
+    const dx = e.touches[0].clientX - sx.current;
+    const dy = e.touches[0].clientY - (sy.current ?? 0);
+    if (!tracking.current) {
+      if (Math.abs(dx) < 6 && Math.abs(dy) < 6) return;
+      if (Math.abs(dy) > Math.abs(dx) * 1.3) { sx.current = null; return; }
+      tracking.current = true;
+    }
+    setTx(dx);
+  }, []);
+  const onTouchEnd = useCallback(() => {
+    if (!tracking.current || sx.current === null) return;
+    sx.current = null; tracking.current = false; setTrans(true);
+    const cur = curTx.current;
+    if (Math.abs(cur) >= threshold) { setTx(cur > 0 ? 520 : -520); setTimeout(onDelete, 260); }
+    else setTx(0);
+  }, [onDelete, threshold]);
+
+  const progress = Math.min(Math.abs(tx) / threshold, 1);
+  const style: React.CSSProperties = {
+    transform: `translateX(${tx}px)`,
+    transition: trans ? 'transform 0.26s cubic-bezier(0.34,1.56,0.64,1)' : undefined,
+  };
+  return { onTouchStart, onTouchMove, onTouchEnd, style, progress };
+}
+
+function Swipeable({ onDelete, children }: { onDelete: () => void; children: (s: ReturnType<typeof useSwipeDelete>) => React.ReactNode }) {
+  const s = useSwipeDelete(onDelete);
+  return (
+    <div className="relative overflow-hidden rounded-2xl">
+      <div className="pointer-events-none absolute inset-0 flex items-center justify-center gap-2 rounded-2xl bg-rose-500/20"
+        style={{ opacity: s.progress }}>
+        <Trash2 className="h-5 w-5 text-rose-400" />
+        <span className="text-xs font-bold text-rose-400">Delete</span>
+      </div>
+      {children(s)}
+    </div>
+  );
+}
+
+// ── Qty selector ──────────────────────────────────────────────────────────────
+function QtySelector({ qty, onChange }: { qty: number; onChange: (v: number) => void }) {
+  return (
+    <div className="flex items-center gap-2">
+      <button type="button" onClick={() => onChange(Math.max(1, qty - 1))}
+        className="flex h-8 w-8 items-center justify-center rounded-lg border border-white/10 bg-white/[0.04] text-white/60 hover:bg-white/[0.08] hover:text-white transition active:scale-95">
+        <Minus className="h-3.5 w-3.5" />
+      </button>
+      <input type="number" min={1} max={200} value={qty}
+        onChange={e => { const v = parseInt(e.target.value,10); if (!isNaN(v)&&v>=1&&v<=200) onChange(v); }}
+        className="h-8 w-14 rounded-lg border border-white/10 bg-white/[0.04] text-center text-sm font-bold text-white outline-none focus:border-sky-500/40" />
+      <button type="button" onClick={() => onChange(Math.min(200, qty + 1))}
+        className="flex h-8 w-8 items-center justify-center rounded-lg border border-white/10 bg-white/[0.04] text-white/60 hover:bg-white/[0.08] hover:text-white transition active:scale-95">
+        <Plus className="h-3.5 w-3.5" />
+      </button>
+      <span className="text-xs text-white/35">cards</span>
+    </div>
+  );
+}
+
+// ── Card Picker ───────────────────────────────────────────────────────────────
+function CardPicker({ cards, selected, onSelect }: {
+  cards: RuCardSummary[]; selected: RuCardSummary|null; onSelect: (c: RuCardSummary) => void;
+}) {
+  const [open, setOpen] = useState(false);
+  const [search, setSearch] = useState('');
+  const ref = useRef<HTMLDivElement>(null);
+  const inp = useRef<HTMLInputElement>(null);
+  useEffect(() => {
+    const h = (e: MouseEvent) => { if (ref.current && !ref.current.contains(e.target as Node)) setOpen(false); };
+    document.addEventListener('mousedown', h); return () => document.removeEventListener('mousedown', h);
+  }, []);
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    if (!q) return cards.slice(0, 20);
+    return cards.filter(c => c.name.toLowerCase().includes(q) || c.teamShort.toLowerCase().includes(q) || c.position.toLowerCase().includes(q)).slice(0, 30);
+  }, [cards, search]);
+  function pick(card: RuCardSummary) { onSelect(card); setOpen(false); setSearch(''); }
+  return (
+    <div ref={ref} className="relative">
+      <button type="button" onClick={() => { setOpen(v => !v); setTimeout(() => inp.current?.focus(), 40); }}
+        className={cn('flex w-full items-center gap-3 rounded-xl border px-3 py-2.5 text-left transition-colors',
+          open ? 'border-sky-500/40 bg-sky-500/[0.04]' : 'border-white/10 bg-white/[0.03] hover:border-white/20')}>
+        {selected ? (
+          <>
+            <CardThumb src={selected.imgSm} alt={selected.name} size="sm" />
+            <div className="min-w-0 flex-1">
+              <p className="truncate text-sm font-semibold text-white">{selected.name}</p>
+              <p className="text-[11px] text-white/40">{selected.teamShort} · {selected.position} · OVR {selected.ovr}</p>
+            </div>
+            <span className={cn('flex-shrink-0 rounded border px-1.5 py-0.5 text-[10px] font-bold uppercase', rs(selected.rarity))}>{selected.rarity}</span>
+          </>
+        ) : (
+          <>
+            <Search className="h-4 w-4 flex-shrink-0 text-white/30" />
+            <span className="text-sm text-white/35">Search player cards…</span>
+            <ChevronDown className="ml-auto h-4 w-4 flex-shrink-0 text-white/25" />
+          </>
+        )}
+      </button>
+      {open && (
+        <div className="absolute left-0 right-0 top-full z-50 mt-1.5 overflow-hidden rounded-xl border border-white/10 bg-[#0d1621] shadow-2xl shadow-black/70">
+          <div className="border-b border-white/[0.06] px-3 py-2.5">
+            <div className="flex items-center gap-2">
+              <Search className="h-3.5 w-3.5 flex-shrink-0 text-white/30" />
+              <input ref={inp} value={search} onChange={e => setSearch(e.target.value)} placeholder="Name, team, or position…"
+                className="w-full bg-transparent text-sm text-white outline-none placeholder:text-white/30" />
+              {search && <button onClick={() => setSearch('')} className="text-white/30 hover:text-white/60"><X className="h-3.5 w-3.5" /></button>}
+            </div>
+          </div>
+          <div className="max-h-64 overflow-y-auto">
+            {filtered.length === 0 ? <p className="px-4 py-5 text-center text-sm text-white/30">No cards found</p>
+              : filtered.map(card => (
+                <button key={card.uuid} type="button" onClick={() => pick(card)}
+                  className={cn('flex w-full items-center gap-2.5 px-3 py-2 text-left hover:bg-white/[0.04] transition-colors', selected?.uuid === card.uuid && 'bg-sky-500/[0.06]')}>
+                  <CardThumb src={card.imgSm} alt={card.name} size="sm" />
+                  <div className="min-w-0 flex-1">
+                    <p className="truncate text-sm font-medium text-white">{card.name}</p>
+                    <p className="text-[11px] text-white/40">{card.teamShort} · {card.position}</p>
+                  </div>
+                  <div className="flex flex-shrink-0 flex-col items-end gap-0.5">
+                    <span className="text-xs font-bold text-white/65">{card.ovr}</span>
+                    <span className={cn('rounded border px-1 py-px text-[9px] font-bold uppercase', rs(card.rarity))}>{card.rarity}</span>
+                  </div>
+                </button>
+              ))}
+          </div>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ── Stat Tile ─────────────────────────────────────────────────────────────────
+function StatTile({ label, value, sub, color }: { label: string; value: string; sub?: string; color?: 'emerald'|'rose'|'amber' }) {
+  const vc = color === 'emerald' ? 'text-emerald-300' : color === 'rose' ? 'text-rose-300' : color === 'amber' ? 'text-amber-300' : 'text-white';
+  return (
+    <div className="flex flex-col gap-0.5 rounded-2xl border border-white/[0.06] bg-white/[0.025] px-3.5 py-3">
+      <p className="text-[10px] font-semibold uppercase tracking-widest text-white/35">{label}</p>
+      <p className={cn('text-base font-black tabular-nums leading-snug', vc)}>{value}</p>
+      {sub && <p className="text-[11px] text-white/40">{sub}</p>}
+    </div>
+  );
+}
+
+// ── Stub Profit Banner ────────────────────────────────────────────────────────
+function StubProfitBanner({ total, ruCount }: { total: number; ruCount: number }) {
+  const pos = total >= 0;
+  return (
+    <div className={cn(
+      'mb-5 overflow-hidden rounded-2xl border',
+      pos ? 'border-amber-500/20 bg-gradient-to-r from-amber-500/[0.07] to-amber-600/[0.03]'
+           : 'border-rose-500/20 bg-gradient-to-r from-rose-500/[0.07] to-rose-600/[0.03]',
+    )}>
+      <div className="flex items-center gap-4 px-5 py-4">
+        <img src={stubsImg} alt="stubs" className="h-11 w-11 flex-shrink-0 object-contain" />
+        <div className="min-w-0 flex-1">
+          <p className="text-[10px] font-bold uppercase tracking-widest text-amber-400/80">
+            Showcast Total Profit
+          </p>
+          <p className={cn('text-2xl font-black tabular-nums leading-tight', pos ? 'text-amber-200' : 'text-rose-300')}>
+            {fmtSigned(total)} stubs
+          </p>
+          <p className="mt-0.5 text-[11px] text-white/35">
+            From selling cards across {ruCount} roster update{ruCount !== 1 ? 's' : ''} · <span className="text-white/50 font-medium">not your account balance</span>
+          </p>
+        </div>
+        <Info className="h-4 w-4 flex-shrink-0 text-white/20" title="This is your profit from card sales tracked in this app, not your actual in-game stubs balance." />
+      </div>
+    </div>
+  );
+}
+
+// ── Holding Row ───────────────────────────────────────────────────────────────
+function HoldingRow({ inv, onSell, onDelete, onUpdateQty, onToggleHold }: {
+  inv: TrackerInvestment; onSell: (sp: number) => Promise<void>; onDelete: () => void;
+  onUpdateQty: (qty: number) => Promise<void>; onToggleHold: () => Promise<void>;
+}) {
+  const [selling, setSelling] = useState(false);
+  const [sellInput, setSellInput] = useState('');
+  const [saving, setSaving] = useState(false);
+  const [err, setErr] = useState('');
+  const [editingQty, setEditingQty] = useState(false);
+  const [newQty, setNewQty] = useState(inv.qty);
+  const [savingQty, setSavingQty] = useState(false);
+  const [toggling, setToggling] = useState(false);
+
+  async function toggleHold() {
+    setToggling(true);
+    try { await onToggleHold(); } catch { /* silent — optimistic update already applied */ } finally { setToggling(false); }
+  }
+  const parsed = parseInt(sellInput.replace(/[^0-9]/g,''), 10);
+  const sellOk = !isNaN(parsed) && parsed >= 0;
+  const preview = sellOk ? (parsed - inv.buyPrice) * inv.qty : null;
+  const ovrUp = inv.projectedOvr > inv.currentOvr;
+  const ovrDn = inv.projectedOvr < inv.currentOvr;
+  const projPos = inv.projectedProfit >= 0;
+
+  async function confirm() {
+    if (!sellOk) return;
+    setSaving(true); setErr('');
+    try { await onSell(parsed); } catch { setErr('Failed. Try again.'); } finally { setSaving(false); }
+  }
+
+  async function saveQty() {
+    if (newQty === inv.qty) { setEditingQty(false); return; }
+    setSavingQty(true);
+    try { await onUpdateQty(newQty); setEditingQty(false); }
+    catch { /* keep open so user can retry */ }
+    finally { setSavingQty(false); }
+  }
+
+  return (
+    <Swipeable onDelete={onDelete}>
+      {({ onTouchStart, onTouchMove, onTouchEnd, style }) => (
+        <div onTouchStart={onTouchStart} onTouchMove={onTouchMove} onTouchEnd={onTouchEnd}
+          style={style} className="overflow-hidden rounded-2xl border border-white/[0.06] bg-[#0a0f1a] select-none">
+          <div className="flex items-start gap-3 p-3.5">
+            <CardThumb src={inv.cardImg} alt={inv.cardName} />
+            <div className="min-w-0 flex-1">
+              <div className="flex flex-wrap items-center gap-1.5">
+                <p className="text-sm font-semibold text-white leading-tight">{inv.cardName}</p>
+                <span className={cn('rounded border px-1.5 py-px text-[9px] font-bold uppercase flex-shrink-0', rs(inv.cardRarity))}>{inv.cardRarity}</span>
+                {inv.holdNextRu && (
+                  <span className="inline-flex items-center gap-0.5 rounded-full border border-violet-400/30 bg-violet-500/15 px-1.5 py-px text-[9px] font-bold uppercase tracking-wide text-violet-300 flex-shrink-0">
+                    <Clock className="h-2 w-2" />Next RU
+                  </span>
+                )}
+              </div>
+              <div className="mt-0.5 flex items-center gap-1.5 text-[11px]">
+                <span className="text-white/45">OVR {inv.currentOvr}</span>
+                {inv.likelyChange !== 0 && <>
+                  <span className="text-white/20">→</span>
+                  <span className={cn('font-bold', ovrUp ? 'text-emerald-400' : 'text-rose-400')}>
+                    {inv.projectedOvr}
+                    {ovrUp && <TrendingUp className="ml-0.5 inline h-2.5 w-2.5" />}
+                    {ovrDn && <TrendingDown className="ml-0.5 inline h-2.5 w-2.5" />}
+                  </span>
+                </>}
+              </div>
+              {/* Qty display / inline editor */}
+              {editingQty ? (
+                <div className="mt-2 flex flex-wrap items-center gap-2">
+                  <QtySelector qty={newQty} onChange={setNewQty} />
+                  <div className="flex items-center gap-2">
+                    <button onClick={saveQty} disabled={savingQty}
+                      className={cn('flex h-8 items-center gap-1 rounded-lg px-3 text-xs font-semibold transition-all',
+                        savingQty ? 'text-white/30' : 'bg-sky-500/15 text-sky-300 hover:bg-sky-500/25')}>
+                      {savingQty ? <Loader2 className="h-3 w-3 animate-spin" /> : <Check className="h-3 w-3" />}
+                      Save
+                    </button>
+                    <button onClick={() => { setEditingQty(false); setNewQty(inv.qty); }}
+                      className="text-[11px] text-white/30 hover:text-white/55 transition">Cancel</button>
+                  </div>
+                </div>
+              ) : (
+                <div className="mt-1.5 flex items-center gap-1.5">
+                  <p className="text-[11px] text-white/40">
+                    ×{inv.qty} @ <span className="font-semibold text-white/60">{fmt(inv.buyPrice)}</span> = <span className="font-bold text-white/70">{fmt(inv.totalCost)}</span> stubs
+                  </p>
+                  <button onClick={() => { setNewQty(inv.qty); setEditingQty(true); }}
+                    title="Edit quantity"
+                    className="flex items-center justify-center rounded p-0.5 text-white/20 hover:text-white/55 transition">
+                    <Pencil className="h-2.5 w-2.5" />
+                  </button>
+                </div>
+              )}
+              <div className="mt-2.5 grid grid-cols-3 gap-1.5">
+                <div className="rounded-lg bg-white/[0.04] px-2 py-1.5">
+                  <p className="text-[9px] uppercase tracking-wide text-white/30">QS Now</p>
+                  <p className="text-[11px] font-semibold text-white/65">{fmt(inv.currentQs)}</p>
+                </div>
+                <div className={cn('rounded-lg px-2 py-1.5', ovrUp ? 'bg-emerald-500/[0.08]' : ovrDn ? 'bg-rose-500/[0.06]' : 'bg-white/[0.04]')}>
+                  <p className="text-[9px] uppercase tracking-wide text-white/30">Proj. QS</p>
+                  <p className={cn('text-[11px] font-semibold', ovrUp ? 'text-emerald-300' : ovrDn ? 'text-rose-300' : 'text-white/65')}>{fmt(inv.projectedQs)}</p>
+                </div>
+                <div className={cn('rounded-lg px-2 py-1.5', projPos ? 'bg-emerald-500/[0.08]' : 'bg-rose-500/[0.06]')}>
+                  <p className="text-[9px] uppercase tracking-wide text-white/30">Proj. P&L</p>
+                  <p className={cn('text-[11px] font-bold', projPos ? 'text-emerald-300' : 'text-rose-300')}>{fmtSigned(inv.projectedProfit)}</p>
+                  <p className={cn('text-[9px]', projPos ? 'text-emerald-400/60' : 'text-rose-400/60')}>{fmtPct(inv.projectedRoiPct)}</p>
+                </div>
+              </div>
+            </div>
+            <div className="flex flex-shrink-0 flex-col items-end gap-1.5">
+              <button onClick={() => { setSelling(v => !v); setSellInput(''); setErr(''); }}
+                className={cn('rounded-xl px-3 py-1.5 text-xs font-semibold transition-all',
+                  selling ? 'bg-white/[0.06] text-white/45' : 'bg-emerald-500/15 text-emerald-300 hover:bg-emerald-500/25')}>
+                {selling ? 'Cancel' : 'Mark Sold'}
+              </button>
+              <button onClick={toggleHold} disabled={toggling}
+                title={inv.holdNextRu ? 'Unmark — not holding for next RU' : 'Hold into next RU'}
+                className={cn(
+                  'flex items-center gap-1 rounded-xl px-3 py-1.5 text-xs font-semibold transition-all',
+                  toggling ? 'text-white/20' :
+                  inv.holdNextRu
+                    ? 'bg-violet-500/20 text-violet-300 hover:bg-violet-500/10'
+                    : 'bg-white/[0.04] text-white/35 hover:bg-violet-500/15 hover:text-violet-300',
+                )}>
+                <Clock className="h-3 w-3" />
+                {inv.holdNextRu ? 'Holding' : 'Hold'}
+              </button>
+            </div>
+          </div>
+          {selling && (
+            <div className="border-t border-white/[0.05] bg-emerald-500/[0.03] px-3.5 pb-3.5 pt-3">
+              <p className="mb-2 text-[11px] font-semibold uppercase tracking-wide text-emerald-400/60">What did you sell for per card?</p>
+              <div className="flex items-center gap-2">
+                <input type="number" min={0} value={sellInput} onChange={e => { setSellInput(e.target.value); setErr(''); }}
+                  onKeyDown={e => e.key === 'Enter' && confirm()} placeholder={`e.g. ${fmt(inv.currentQs)}`} autoFocus
+                  className="flex-1 rounded-xl border border-white/10 bg-white/[0.04] px-3 py-2 text-sm text-white outline-none focus:border-emerald-500/40 placeholder:text-white/20" />
+                <button onClick={confirm} disabled={!sellOk || saving}
+                  className={cn('flex h-9 flex-shrink-0 items-center gap-1.5 rounded-xl px-4 text-sm font-semibold transition-all',
+                    sellOk && !saving ? 'bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/30' : 'cursor-not-allowed bg-white/[0.04] text-white/25')}>
+                  {saving ? <Loader2 className="h-3.5 w-3.5 animate-spin" /> : <Check className="h-3.5 w-3.5" />}
+                  Confirm
+                </button>
+              </div>
+              {sellOk && preview !== null && (
+                <p className={cn('mt-1.5 text-xs font-semibold', preview >= 0 ? 'text-emerald-400' : 'text-rose-400')}>
+                  {fmtSigned(preview)} stubs ({fmtPct((preview / inv.totalCost) * 100)})
+                </p>
+              )}
+              {err && <p className="mt-1.5 text-xs text-rose-400">{err}</p>}
+            </div>
+          )}
+        </div>
+      )}
+    </Swipeable>
+  );
+}
+
+// ── Sold Row ──────────────────────────────────────────────────────────────────
+function SoldRow({ inv, onUnsell, onDelete }: {
+  inv: TrackerInvestment; onUnsell: () => void; onDelete: () => void;
+}) {
+  const pos = (inv.profit ?? 0) >= 0;
+  return (
+    <Swipeable onDelete={onDelete}>
+      {({ onTouchStart, onTouchMove, onTouchEnd, style }) => (
+        <div onTouchStart={onTouchStart} onTouchMove={onTouchMove} onTouchEnd={onTouchEnd}
+          style={style} className={cn('flex items-start gap-3 rounded-2xl border p-3.5 select-none',
+            pos ? 'border-emerald-500/15 bg-emerald-500/[0.03]' : 'border-rose-500/15 bg-rose-500/[0.03]')}>
+          <CardThumb src={inv.cardImg} alt={inv.cardName} />
+          <div className="min-w-0 flex-1">
+            <div className="flex flex-wrap items-center gap-1.5">
+              <p className="text-sm font-semibold text-white leading-tight">{inv.cardName}</p>
+              <span className={cn('flex items-center gap-0.5 rounded px-1.5 py-px text-[9px] font-bold uppercase flex-shrink-0',
+                pos ? 'bg-emerald-500/15 text-emerald-400' : 'bg-rose-500/15 text-rose-400')}>
+                <Check className="h-2.5 w-2.5" /> SOLD
+              </span>
+            </div>
+            <p className="mt-0.5 text-[11px] text-white/40">OVR {inv.currentOvr}</p>
+            <div className="mt-2.5 grid grid-cols-3 gap-1.5">
+              <div className="rounded-lg bg-white/[0.04] px-2 py-1.5">
+                <p className="text-[9px] uppercase tracking-wide text-white/30">Bought</p>
+                <p className="text-[11px] font-semibold text-white/65">{fmt(inv.buyPrice)}<span className="text-white/30">/ea</span></p>
+                <p className="text-[10px] text-white/35">{fmt(inv.totalCost)} total</p>
+              </div>
+              <div className="rounded-lg bg-white/[0.04] px-2 py-1.5">
+                <p className="text-[9px] uppercase tracking-wide text-white/30">Sold</p>
+                <p className="text-[11px] font-semibold text-white/65">{fmt(inv.sellPrice!)}<span className="text-white/30">/ea</span></p>
+                <p className="text-[10px] text-white/35">{fmt(inv.totalRevenue!)} total</p>
+              </div>
+              <div className={cn('rounded-lg px-2 py-1.5', pos ? 'bg-emerald-500/10' : 'bg-rose-500/10')}>
+                <p className="text-[9px] uppercase tracking-wide text-white/30">Profit</p>
+                <p className={cn('text-[11px] font-bold', pos ? 'text-emerald-300' : 'text-rose-300')}>{fmtSigned(inv.profit!)}</p>
+                <p className={cn('text-[9px]', pos ? 'text-emerald-400/60' : 'text-rose-400/60')}>{fmtPct(inv.roiPct!)}</p>
+              </div>
+            </div>
+          </div>
+          <button onClick={onUnsell} title="Undo sale"
+            className="flex h-7 w-7 flex-shrink-0 items-center justify-center rounded-lg text-white/20 hover:bg-white/[0.06] hover:text-white/50 transition">
+            <RotateCcw className="h-3 w-3" />
+          </button>
+        </div>
+      )}
+    </Swipeable>
+  );
+}
+
+// ── History Card (read-only, for past RU view) ────────────────────────────────
+function HistoryCard({ inv }: { inv: TrackerInvestment }) {
+  const sold = inv.soldAt !== null;
+  const pos = sold && (inv.profit ?? 0) >= 0;
+  return (
+    <div className={cn('flex items-start gap-3 rounded-2xl border p-3.5',
+      sold ? (pos ? 'border-emerald-500/12 bg-emerald-500/[0.025]' : 'border-rose-500/12 bg-rose-500/[0.025]')
+           : 'border-white/[0.06] bg-white/[0.02]')}>
+      <CardThumb src={inv.cardImg} alt={inv.cardName} />
+      <div className="min-w-0 flex-1">
+        <div className="flex flex-wrap items-center gap-1.5">
+          <p className="text-sm font-semibold text-white leading-tight">{inv.cardName}</p>
+          {sold ? (
+            <span className={cn('flex items-center gap-0.5 rounded px-1.5 py-px text-[9px] font-bold uppercase flex-shrink-0',
+              pos ? 'bg-emerald-500/15 text-emerald-400' : 'bg-rose-500/15 text-rose-400')}>
+              <Check className="h-2.5 w-2.5" /> SOLD
+            </span>
+          ) : (
+            <span className="rounded px-1.5 py-px text-[9px] font-bold uppercase bg-white/[0.06] text-white/40 flex-shrink-0">
+              STILL HOLDING
+            </span>
+          )}
+        </div>
+        <p className="mt-0.5 text-[11px] text-white/40">OVR {inv.cardOvr} · {inv.cardRarity}</p>
+        <p className="mt-1 text-[11px] text-white/50">
+          ×{inv.qty} @ {fmt(inv.buyPrice)}/ea = <span className="font-semibold text-white/65">{fmt(inv.totalCost)}</span>
+        </p>
+        {sold && (
+          <p className={cn('mt-0.5 text-[11px] font-semibold', pos ? 'text-emerald-400' : 'text-rose-400')}>
+            Sold @ {fmt(inv.sellPrice!)}/ea → <span className="font-bold">{fmtSigned(inv.profit!)}</span> stubs ({fmtPct(inv.roiPct!)})
+          </p>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// ── Main ──────────────────────────────────────────────────────────────────────
+export function Tracker() {
+  const { token } = useAuth();
+  const { planType, loading: accessLoading } = useAccess();
+  const [, navigate] = useLocation();
+  const [showUpgrade, setShowUpgrade] = useState(false);
+
+  // Card picker / add form
+  const [selectedCard, setSelectedCard] = useState<RuCardSummary|null>(null);
+  const [qty, setQty] = useState(20);
+  const [buyInput, setBuyInput] = useState('');
+  const [adding, setAdding] = useState(false);
+  const [addError, setAddError] = useState('');
+
+  // Data
+  const [investments, setInvestments] = useState<TrackerInvestment[]>([]);
+  const [currentRuNumber, setCurrentRuNumber] = useState(4);
+  const [activeRu, setActiveRu] = useState<number>(4); // which tab
+  const [invLoading, setInvLoading] = useState(true);
+  const [loadError, setLoadError] = useState<string | null>(null);
+
+  const { data: cardData, isLoading: cardsLoading } = useListRuCards();
+  const allCards = useMemo(() => cardData?.cards ?? [], [cardData]);
+  const apiBase = import.meta.env.BASE_URL.replace(/\/$/, '').replace(/\/[^/]+$/, '');
+
+  // ── Load ─────────────────────────────────────────────────────────────────
+  const load = useCallback(async () => {
+    if (!token) return;
+    setLoadError(null);
+    try {
+      const [invRes, metaRes] = await Promise.all([
+        fetch(`${apiBase}/api/tracker`, { headers: { Authorization: `Bearer ${token}` } }),
+        fetch(`${apiBase}/api/tracker/meta`, { headers: { Authorization: `Bearer ${token}` } }),
+      ]);
+      if (invRes.status === 401 || invRes.status === 403) {
+        setLoadError('Session expired — please sign out and sign back in.');
+        setInvestments([]);
+        return;
+      }
+      if (!invRes.ok) {
+        setLoadError('Failed to load investments. Pull down to retry.');
+        return;
+      }
+      const invData = await invRes.json();
+      const metaData = await metaRes.json();
+      if (Array.isArray(invData)) setInvestments(invData);
+      if (metaData.currentRuNumber) {
+        setCurrentRuNumber(metaData.currentRuNumber);
+        setActiveRu(metaData.currentRuNumber);
+      }
+    } catch { setLoadError('Network error — check your connection and try again.'); }
+    finally { setInvLoading(false); }
+  }, [token, apiBase]);
+
+  useEffect(() => { load(); }, [load]);
+
+  // ── Add ───────────────────────────────────────────────────────────────────
+  const minQs = selectedCard ? quickSell(selectedCard.ovr) : 0;
+  const parsedBuy = parseInt(buyInput.replace(/[^0-9]/g,''), 10);
+  const buyValid = !isNaN(parsedBuy) && parsedBuy >= minQs && parsedBuy > 0;
+  const totalPreview = buyValid ? parsedBuy * qty : null;
+  const canAdd = !!selectedCard && buyValid && !adding && planType !== 'free';
+
+  async function handleAdd() {
+    if (!canAdd || !token || !selectedCard) return;
+    setAdding(true); setAddError('');
+    try {
+      const r = await fetch(`${apiBase}/api/tracker`, {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+        body: JSON.stringify({ cardUuid: selectedCard.uuid, buyPrice: parsedBuy, qty }),
+      });
+      const d = await r.json();
+      if (!r.ok) { setAddError(d.error ?? 'Failed to add'); return; }
+      await load();
+      setSelectedCard(null); setBuyInput(''); setQty(20);
+    } catch { setAddError('Network error. Try again.'); }
+    finally { setAdding(false); }
+  }
+
+  // ── Sell / Unsell / Delete ────────────────────────────────────────────────
+  async function handleSell(id: string, sellPrice: number) {
+    if (!token) return;
+    const r = await fetch(`${apiBase}/api/tracker/${id}/sell`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ sellPrice }),
+    });
+    if (!r.ok) throw new Error('failed');
+    const updated: TrackerInvestment = await r.json();
+    setInvestments(prev => prev.map(i => i.id === id ? updated : i));
+  }
+  async function handleUnsell(id: string) {
+    if (!token) return;
+    await fetch(`${apiBase}/api/tracker/${id}/sell`, { method: 'DELETE', headers: { Authorization: `Bearer ${token}` } });
+    await load();
+  }
+  async function handleDelete(id: string) {
+    if (!token) return;
+    setInvestments(prev => prev.filter(i => i.id !== id));
+    await fetch(`${apiBase}/api/tracker/${id}`, { method: 'DELETE', headers: { Authorization: `Bearer ${token}` } });
+  }
+  async function handleToggleHold(id: string) {
+    if (!token) return;
+    const r = await fetch(`${apiBase}/api/tracker/${id}/hold`, {
+      method: 'PATCH',
+      headers: { Authorization: `Bearer ${token}` },
+    });
+    if (!r.ok) throw new Error('failed');
+    const updated: TrackerInvestment = await r.json();
+    setInvestments(prev => prev.map(i => i.id === id ? updated : i));
+  }
+
+  async function handleUpdateQty(id: string, qty: number) {
+    if (!token) return;
+    const r = await fetch(`${apiBase}/api/tracker/${id}`, {
+      method: 'PATCH',
+      headers: { 'Content-Type': 'application/json', Authorization: `Bearer ${token}` },
+      body: JSON.stringify({ qty }),
+    });
+    if (!r.ok) throw new Error('failed');
+    const updated: TrackerInvestment = await r.json();
+    setInvestments(prev => prev.map(i => i.id === id ? updated : i));
+  }
+
+  // ── Derived ───────────────────────────────────────────────────────────────
+  // Group all investments by RU number
+  const byRu = useMemo(() => {
+    const map = new Map<number, TrackerInvestment[]>();
+    for (const inv of investments) {
+      const ru = inv.ruNumber ?? currentRuNumber;
+      if (!map.has(ru)) map.set(ru, []);
+      map.get(ru)!.push(inv);
+    }
+    return map;
+  }, [investments, currentRuNumber]);
+
+  // All RU numbers to show as tabs (always include current, sort desc)
+  const ruNumbers = useMemo(() => {
+    const nums = new Set([currentRuNumber, ...byRu.keys()]);
+    return [...nums].sort((a, b) => b - a);
+  }, [byRu, currentRuNumber]);
+
+  // Total all-time realized profit
+  const allTimeProfit = useMemo(
+    () => investments.filter(i => i.soldAt).reduce((s, i) => s + (i.profit ?? 0), 0),
+    [investments],
+  );
+  const rusSoldIn = useMemo(() => {
+    const rusWithSales = new Set(investments.filter(i => i.soldAt).map(i => i.ruNumber));
+    return rusWithSales.size;
+  }, [investments]);
+
+  // Investments for active tab
+  const activeInvestments = byRu.get(activeRu) ?? [];
+  const activeHoldings = activeInvestments.filter(i => !i.soldAt);
+  const activeSold = activeInvestments.filter(i => i.soldAt);
+  const isCurrentRu = activeRu === currentRuNumber;
+
+  // Summary stats for active tab
+  const activeInvested = activeInvestments.reduce((s, i) => s + i.totalCost, 0);
+  const activeProjPL = activeHoldings.reduce((s, i) => s + i.projectedProfit, 0);
+  const activeRealPL = activeSold.reduce((s, i) => s + (i.profit ?? 0), 0);
+  const activeHits = activeSold.filter(i => (i.profit ?? 0) > 0).length;
+  const activeHitRate = activeSold.length > 0 ? Math.round((activeHits / activeSold.length) * 100) : null;
+  // Stub net = total stubs received from sales minus total stubs spent (all cards in this RU)
+  const activeStubsReceived = activeSold.reduce((s, i) => s + (i.totalRevenue ?? 0), 0);
+  const activeStubNet = activeStubsReceived - activeInvested;
+
+  const isFree = !accessLoading && planType === 'free';
+
+  // Full subscription gate — free users see an upgrade wall, nothing else
+  if (isFree) {
+    return (
+      <div className="min-h-screen bg-[#06090f] text-white flex flex-col">
+        <header className="sticky top-0 z-20 border-b border-white/[0.06] bg-[#06090f]/85 backdrop-blur-xl">
+          <div className="mx-auto flex h-14 max-w-[760px] items-center px-4">
+            <button onClick={() => navigate('/predictions')}
+              className="flex items-center gap-1.5 text-sm text-white/45 hover:text-white transition">
+              <ArrowLeft className="h-4 w-4" /> Back
+            </button>
+          </div>
+        </header>
+        <div className="flex flex-1 flex-col items-center justify-center gap-6 px-6 text-center">
+          <div className="flex h-16 w-16 items-center justify-center rounded-3xl bg-emerald-500/10">
+            <TrendingUp className="h-7 w-7 text-emerald-400/70" />
+          </div>
+          <div>
+            <h2 className="text-xl font-bold text-white">Investment Tracker</h2>
+            <p className="mt-2 max-w-xs text-sm text-white/45">
+              Log your card buys, track projected profits, and see your real stub P&L across every Roster Update.
+            </p>
+          </div>
+          <button
+            onClick={() => setShowUpgrade(true)}
+            className="rounded-2xl bg-emerald-500 px-8 py-3 text-sm font-bold text-white hover:bg-emerald-400 transition"
+          >
+            Unlock with a Subscription
+          </button>
+        </div>
+        {showUpgrade && <UpgradeModal open={showUpgrade} onClose={() => setShowUpgrade(false)} />}
+      </div>
+    );
+  }
+
+  return (
+    <div className="min-h-screen bg-[#06090f] text-white">
+      <div className="pointer-events-none fixed inset-x-0 top-0 h-80 bg-[radial-gradient(55%_90%_at_50%_0%,rgba(16,185,129,0.04),transparent)]" />
+
+      {/* Header */}
+      <header className="sticky top-0 z-20 border-b border-white/[0.06] bg-[#06090f]/85 backdrop-blur-xl">
+        <div className="mx-auto flex h-14 max-w-[760px] items-center px-4">
+          <button onClick={() => navigate('/predictions')}
+            className="flex items-center gap-1.5 text-sm text-white/45 hover:text-white transition">
+            <ArrowLeft className="h-4 w-4" /> Back
+          </button>
+          <div className="flex flex-1 items-center justify-center gap-2">
+            <TrendingUp className="h-4 w-4 text-emerald-400" />
+            <h1 className="text-sm font-bold text-white">Investment Tracker</h1>
+          </div>
+          <div className="w-16" />
+        </div>
+      </header>
+
+      <main className="mx-auto max-w-[760px] px-4 pb-28 pt-5">
+
+        {/* ── Stub Profit Banner ─────────────────────────────────────── */}
+        <StubProfitBanner total={allTimeProfit} ruCount={rusSoldIn || 1} />
+
+        {/* ── Add Form (current RU only) ─────────────────────────────── */}
+        {isCurrentRu && (
+          <div className="mb-5 overflow-hidden rounded-2xl border border-white/[0.06] bg-white/[0.02]">
+            <div className="border-b border-white/[0.05] px-4 py-3">
+              <h2 className="text-[10px] font-bold uppercase tracking-widest text-white/35">Add Investment — RU {currentRuNumber}</h2>
+            </div>
+            <div className="p-4">
+              {isFree ? (
+                <div className="flex flex-col items-center gap-3 py-3 text-center">
+                  <div className="flex h-11 w-11 items-center justify-center rounded-2xl bg-emerald-500/10">
+                    <TrendingUp className="h-5 w-5 text-emerald-400/60" />
+                  </div>
+                  <div>
+                    <p className="text-sm font-semibold text-white">Track your stubs</p>
+                    <p className="mt-0.5 text-xs text-white/40">Upgrade to log investments and track real profit.</p>
+                  </div>
+                  <button onClick={() => setShowUpgrade(true)}
+                    className="rounded-xl bg-emerald-500/15 px-5 py-2 text-sm font-semibold text-emerald-300 hover:bg-emerald-500/25 transition">
+                    Upgrade to unlock
+                  </button>
+                </div>
+              ) : (
+                <div className="flex flex-col gap-4">
+                  <div>
+                    <label className="mb-1.5 block text-[11px] font-semibold uppercase tracking-wide text-white/35">Player Card</label>
+                    {cardsLoading
+                      ? <div className="flex h-11 items-center gap-2 rounded-xl border border-white/10 px-3">
+                          <Loader2 className="h-4 w-4 animate-spin text-white/25" />
+                          <span className="text-sm text-white/30">Loading cards…</span>
+                        </div>
+                      : <CardPicker cards={allCards} selected={selectedCard}
+                          onSelect={c => { setSelectedCard(c); setBuyInput(''); setAddError(''); }} />
+                    }
+                  </div>
+                  <div className="grid grid-cols-2 gap-3">
+                    <div>
+                      <label className="mb-1.5 block text-[11px] font-semibold uppercase tracking-wide text-white/35">Quantity</label>
+                      <QtySelector qty={qty} onChange={setQty} />
+                    </div>
+                    <div>
+                      <label className="mb-1.5 block text-[11px] font-semibold uppercase tracking-wide text-white/35">Price / Card</label>
+                      <input type="number" min={minQs} value={buyInput}
+                        onChange={e => { setBuyInput(e.target.value); setAddError(''); }}
+                        onKeyDown={e => e.key === 'Enter' && handleAdd()}
+                        disabled={!selectedCard} placeholder={selectedCard ? `Min ${fmt(minQs)}` : 'Select card'}
+                        className={cn('w-full rounded-xl border bg-white/[0.03] px-3 py-2 text-sm text-white outline-none transition placeholder:text-white/20 disabled:opacity-40',
+                          buyInput && !buyValid ? 'border-rose-500/35' : 'border-white/10 focus:border-sky-500/35')} />
+                      {selectedCard && <p className="mt-1 text-[10px] text-white/30">QS min: {fmt(minQs)} stubs</p>}
+                    </div>
+                  </div>
+                  {totalPreview !== null && (
+                    <div className="rounded-xl border border-white/[0.06] bg-white/[0.02] px-3.5 py-2.5">
+                      <div className="flex items-center justify-between">
+                        <span className="text-xs text-white/40">Total Cost</span>
+                        <span className="text-sm font-bold text-white">{fmt(totalPreview)} stubs</span>
+                      </div>
+                      <p className="mt-0.5 text-[11px] text-white/30">{qty} cards × {fmt(parsedBuy)} each</p>
+                    </div>
+                  )}
+                  {addError && <p className="rounded-lg bg-rose-500/10 px-3 py-2 text-xs text-rose-300">{addError}</p>}
+                  <button onClick={handleAdd} disabled={!canAdd}
+                    className={cn('flex h-10 items-center justify-center gap-2 rounded-xl text-sm font-semibold transition-all',
+                      canAdd ? 'bg-emerald-500/20 text-emerald-300 hover:bg-emerald-500/28' : 'cursor-not-allowed bg-white/[0.04] text-white/20')}>
+                    {adding ? <Loader2 className="h-4 w-4 animate-spin" /> : <Plus className="h-4 w-4" />}
+                    {adding ? 'Adding…' : 'Add to Portfolio'}
+                  </button>
+                </div>
+              )}
+            </div>
+          </div>
+        )}
+
+        {/* ── RU Tabs ────────────────────────────────────────────────── */}
+        {ruNumbers.length > 0 && (
+          <div className="mb-4 flex gap-2 overflow-x-auto pb-0.5 no-scrollbar">
+            {ruNumbers.map(ru => {
+              const isActive = ru === activeRu;
+              const isCur = ru === currentRuNumber;
+              const ruInvs = byRu.get(ru) ?? [];
+              const ruSold = ruInvs.filter(i => i.soldAt);
+              const ruPL = ruSold.reduce((s, i) => s + (i.profit ?? 0), 0);
+              return (
+                <button key={ru} onClick={() => setActiveRu(ru)}
+                  className={cn('flex-shrink-0 rounded-xl border px-4 py-2.5 text-left transition-colors',
+                    isActive ? 'border-sky-500/40 bg-sky-500/15' : 'border-white/10 bg-white/[0.03] hover:border-white/20 hover:bg-white/[0.05]')}>
+                  <div className="flex items-center gap-1.5">
+                    <span className={cn('text-xs font-bold', isActive ? 'text-sky-200' : 'text-white/60')}>
+                      Roster Update {ru}
+                    </span>
+                    {isCur && (
+                      <span className="rounded bg-emerald-500/20 px-1.5 py-px text-[9px] font-bold uppercase text-emerald-400">
+                        Active
+                      </span>
+                    )}
+                  </div>
+                  {ruInvs.length > 0 && (
+                    <p className={cn('mt-0.5 text-[10px]', isActive ? 'text-sky-400/70' : 'text-white/30')}>
+                      {ruInvs.length} card{ruInvs.length !== 1 ? 's' : ''}
+                      {ruSold.length > 0 && (
+                        <span className={cn('ml-1.5 font-semibold', ruPL >= 0 ? 'text-emerald-400/70' : 'text-rose-400/70')}>
+                          {fmtSigned(ruPL)}
+                        </span>
+                      )}
+                    </p>
+                  )}
+                </button>
+              );
+            })}
+          </div>
+        )}
+
+        {/* ── Content ────────────────────────────────────────────────── */}
+        {invLoading ? (
+          <div className="flex h-32 items-center justify-center">
+            <Loader2 className="h-5 w-5 animate-spin text-white/20" />
+          </div>
+        ) : loadError ? (
+          <div className="flex flex-col items-center gap-3 rounded-2xl border border-rose-500/20 bg-rose-500/[0.05] px-6 py-10 text-center">
+            <p className="text-sm font-semibold text-rose-300">{loadError}</p>
+            <button onClick={load}
+              className="rounded-xl bg-white/[0.06] px-5 py-2 text-xs font-semibold text-white/60 hover:bg-white/[0.1] transition">
+              Retry
+            </button>
+          </div>
+        ) : (
+          <>
+            {/* Summary tiles */}
+            {activeInvestments.length > 0 && (
+              <div className="mb-4 grid grid-cols-2 gap-2 sm:grid-cols-3">
+                <StatTile label="Invested" value={fmt(activeInvested)} sub={`${activeInvestments.length} card${activeInvestments.length !== 1 ? 's' : ''}`} />
+                <StatTile label="Stub Net" value={activeSold.length ? fmtSigned(activeStubNet) : '—'}
+                  sub={activeSold.length ? 'received − spent' : 'no sales yet'}
+                  color={activeStubNet > 0 ? 'emerald' : activeStubNet < 0 ? 'rose' : undefined} />
+                <StatTile label="Stub Profit" value={activeSold.length ? fmtSigned(activeRealPL) : '—'}
+                  sub={activeSold.length ? `${activeSold.length} sold` : 'no sales'}
+                  color={activeRealPL > 0 ? 'emerald' : activeRealPL < 0 ? 'rose' : undefined} />
+                <StatTile label="Proj. P&L" value={activeHoldings.length ? fmtSigned(activeProjPL) : '—'}
+                  sub={activeHoldings.length ? `${activeHoldings.length} holding${activeHoldings.length !== 1 ? 's' : ''}` : 'none'}
+                  color={activeProjPL > 0 ? 'emerald' : activeProjPL < 0 ? 'rose' : undefined} />
+                <StatTile label="Hit Rate" value={activeHitRate !== null ? `${activeHitRate}%` : '—'}
+                  sub={activeSold.length > 0 ? `${activeHits}/${activeSold.length} profitable` : 'no sales yet'}
+                  color={activeHitRate !== null ? (activeHitRate >= 50 ? 'emerald' : 'rose') : undefined} />
+              </div>
+            )}
+
+            {/* Current RU: full editable UI */}
+            {isCurrentRu && (
+              <>
+                {activeHoldings.length > 0 && (
+                  <section className="mb-5">
+                    <div className="mb-2.5 flex items-center justify-between">
+                      <h3 className="text-[10px] font-bold uppercase tracking-widest text-white/35">Holdings ({activeHoldings.length})</h3>
+                      <p className="text-[10px] text-white/20">swipe left or right to delete</p>
+                    </div>
+                    <div className="flex flex-col gap-2.5">
+                      {activeHoldings.map(inv => (
+                        <HoldingRow key={inv.id} inv={inv}
+                          onSell={sp => handleSell(inv.id, sp)}
+                          onDelete={() => handleDelete(inv.id)}
+                          onUpdateQty={q => handleUpdateQty(inv.id, q)}
+                          onToggleHold={() => handleToggleHold(inv.id)} />
+                      ))}
+                    </div>
+                  </section>
+                )}
+                {activeSold.length > 0 && (
+                  <section className="mb-5">
+                    <div className="mb-2.5 flex items-center justify-between">
+                      <h3 className="text-[10px] font-bold uppercase tracking-widest text-white/35">Sold ({activeSold.length})</h3>
+                      <p className={cn('text-[11px] font-semibold', activeRealPL >= 0 ? 'text-emerald-400/70' : 'text-rose-400/70')}>
+                        {fmtSigned(activeRealPL)} total
+                      </p>
+                    </div>
+                    <div className="flex flex-col gap-2.5">
+                      {activeSold.map(inv => (
+                        <SoldRow key={inv.id} inv={inv}
+                          onUnsell={() => handleUnsell(inv.id)}
+                          onDelete={() => handleDelete(inv.id)} />
+                      ))}
+                    </div>
+                  </section>
+                )}
+                {activeInvestments.length === 0 && (
+                  <div className="flex flex-col items-center gap-3 rounded-2xl border border-white/[0.05] bg-white/[0.015] px-6 py-14 text-center">
+                    <div className="flex h-14 w-14 items-center justify-center rounded-2xl bg-white/[0.03]">
+                      <TrendingUp className="h-7 w-7 text-white/10" />
+                    </div>
+                    <div>
+                      <p className="text-sm font-semibold text-white/45">No investments for RU {currentRuNumber} yet</p>
+                      <p className="mt-1 text-xs text-white/25">Pick a card above, set quantity and price, then hit Add.</p>
+                    </div>
+                  </div>
+                )}
+              </>
+            )}
+
+            {/* Past RU: read-only history */}
+            {!isCurrentRu && (
+              <section>
+                <div className="mb-3 flex items-center gap-2">
+                  <h3 className="text-[10px] font-bold uppercase tracking-widest text-white/35">
+                    Roster Update {activeRu} History
+                  </h3>
+                  <span className="rounded bg-white/[0.05] px-2 py-px text-[9px] font-semibold uppercase text-white/30">
+                    Read-only
+                  </span>
+                </div>
+                {activeInvestments.length === 0 ? (
+                  <div className="flex flex-col items-center gap-2 rounded-2xl border border-white/[0.05] bg-white/[0.01] px-6 py-10 text-center">
+                    <p className="text-sm text-white/30">No investments recorded for RU {activeRu}</p>
+                  </div>
+                ) : (
+                  <div className="flex flex-col gap-2.5">
+                    {activeInvestments.map(inv => <HistoryCard key={inv.id} inv={inv} />)}
+                  </div>
+                )}
+              </section>
+            )}
+          </>
+        )}
+      </main>
+
+      {showUpgrade && <UpgradeModal open={showUpgrade} onClose={() => setShowUpgrade(false)} />}
+    </div>
+  );
+}

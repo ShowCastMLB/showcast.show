@@ -1,0 +1,891 @@
+import { useMemo, useState, useEffect, useRef, useCallback, type ReactNode } from 'react';
+import { Link, useSearch, useLocation } from 'wouter';
+import {
+  useListRuCards,
+} from '@workspace/api-client-react';
+import type { RuCardSummary } from '@workspace/api-client-react';
+import { RefreshCw, Search, SearchX, LogIn, User, TrendingUp, ChevronRight, Lock } from 'lucide-react';
+import { useAccess } from '@/hooks/useAccess';
+import { UpgradeModal } from '@/components/UpgradeModal';
+import { rarityFromOvr, RARITY_STYLES, getBiggestMovers, type Rarity } from '@/lib/market';
+import badgeDiamond from '@/assets/badge-diamond.webp';
+import badgeGold from '@/assets/badge-gold.png';
+import { RarityBadge } from '@/components/RarityBadge';
+import { Input } from '@/components/ui/input';
+import {
+  Select,
+  SelectContent,
+  SelectItem,
+  SelectTrigger,
+  SelectValue,
+} from '@/components/ui/select';
+import { LiveSeriesCard } from '@/components/LiveSeriesCard';
+import { formatDateShort } from '@/lib/market';
+import { cn } from '@/lib/utils';
+import { useAuth } from '@/contexts/AuthContext';
+import { AuthModal } from '@/components/AuthModal';
+import { HamburgerMenu } from '@/components/HamburgerMenu';
+
+type SortKey = 'profit' | 'roi' | 'change' | 'ovr' | 'cost';
+
+const SORT_LABELS: Record<SortKey, string> = {
+  profit: 'Profit / card',
+  roi: 'ROI %',
+  change: 'Proj. OVR change',
+  ovr: 'Overall (OVR)',
+  cost: 'Cheapest',
+};
+
+// ── Upgrade Spotlight ─────────────────────────────────────────────────────────
+// Compact horizontal strip of the best Diamond/Gold upgrade candidates.
+// Free users see a fully-opaque locked banner — no player names, no OVR numbers.
+
+/**
+ * Full-width locked teaser replacing the pill row for free users.
+ * Tells them HOW MANY upgrades exist, reveals nothing about who they are.
+ */
+function LockedStrip({
+  tier,
+  count,
+  onUnlock,
+}: {
+  tier: 'diamond' | 'gold';
+  count: number;
+  onUnlock: () => void;
+}) {
+  const isDiamond = tier === 'diamond';
+  return (
+    <div className="relative flex items-center overflow-hidden rounded-2xl border border-white/[0.06] bg-white/[0.018] px-5 py-4">
+      {/* Ghost card silhouettes — blurred and nearly invisible */}
+      <div className="pointer-events-none absolute inset-0 flex gap-3 overflow-hidden px-4 py-3 select-none opacity-[0.06] blur-xl">
+        {Array.from({ length: 7 }).map((_, i) => (
+          <div key={i} className="flex min-w-[200px] flex-shrink-0 flex-col gap-2 rounded-xl bg-white/40 p-3">
+            <div className="flex gap-2">
+              <div className="h-[52px] w-[52px] rounded-lg bg-white/60" />
+              <div className="flex-1 space-y-2 pt-1">
+                <div className="h-3 w-24 rounded bg-white/50" />
+                <div className="h-2 w-16 rounded bg-white/30" />
+              </div>
+            </div>
+          </div>
+        ))}
+      </div>
+
+      <div className="relative z-10 flex w-full items-center justify-between gap-4">
+        <div className="flex items-center gap-3">
+          <div className={cn(
+            'flex h-10 w-10 flex-shrink-0 items-center justify-center rounded-xl',
+            isDiamond ? 'bg-sky-500/15' : 'bg-amber-500/15',
+          )}>
+            <Lock className={cn('h-5 w-5', isDiamond ? 'text-sky-400/70' : 'text-amber-400/70')} />
+          </div>
+          <div>
+            <p className={cn('text-sm font-black', isDiamond ? 'text-sky-300' : 'text-amber-300')}>
+              {count} {isDiamond ? 'Gold → Diamond' : 'Silver → Gold'} upgrade{count !== 1 ? 's' : ''} locked
+            </p>
+            <p className="text-[11px] text-white/35">
+              Monthly subscription or season pass reveals every candidate with ROI scores
+            </p>
+          </div>
+        </div>
+        <button
+          onClick={onUnlock}
+          className={cn(
+            'flex-shrink-0 rounded-xl border px-4 py-2 text-xs font-black transition',
+            isDiamond
+              ? 'border-sky-400/30 bg-sky-500/10 text-sky-300 hover:bg-sky-500/20'
+              : 'border-amber-400/30 bg-amber-500/10 text-amber-300 hover:bg-amber-500/20',
+          )}
+        >
+          Unlock
+        </button>
+      </div>
+    </div>
+  );
+}
+
+/**
+ * Locked paywall wall below the free-teaser cards in the grid.
+ * Shows blurred ghost cards + a CTA to subscribe.
+ */
+const GOLD_PRICE_ID    = 'price_1TveMCCTvO22xZMoKlN2KphG'; // $3.99 / mo  (live)
+const DIAMOND_PRICE_ID = 'price_1TveMCCTvO22xZMoWSPJGhLJ'; // $19.99 one-time (live)
+
+function useStripePriceHint() {
+  const [hint, setHint] = useState('Monthly · Season pass');
+  useEffect(() => {
+    const base = import.meta.env.BASE_URL.replace(/\/$/, '').replace(/\/[^/]+$/, '');
+    fetch(`${base}/api/stripe/products`)
+      .then((r) => r.ok ? r.json() : null)
+      .then((body) => {
+        if (!body) return;
+        const all = (body.data ?? []).flatMap((p: any) => p.prices ?? []);
+        const monthly    = all.find((p: any) => p.id === GOLD_PRICE_ID);
+        const seasonPass = all.find((p: any) => p.id === DIAMOND_PRICE_ID);
+        const fmt = (cents: number) => `${(cents / 100).toFixed(2).replace(/\.00$/, '')}`;
+        const parts = [];
+        if (monthly)    parts.push(`Gold ${fmt(monthly.unitAmount)}/mo`);
+        if (seasonPass) parts.push(`Diamond ${fmt(seasonPass.unitAmount)} one-time`);
+        if (parts.length) setHint(parts.join(' · '));
+      })
+      .catch(() => {});
+  }, []);
+  return hint;
+}
+
+function LockedWall({ count, onUnlock }: { count: number; onUnlock: () => void }) {
+  const priceHint = useStripePriceHint();
+  return (
+    <div className="relative mt-6 overflow-hidden rounded-2xl border border-violet-500/20 bg-violet-500/[0.03] p-10 text-center">
+      {/* Ghost card background */}
+      <div className="pointer-events-none absolute inset-0 grid grid-cols-4 gap-3 p-5 select-none opacity-[0.07] blur-md">
+        {Array.from({ length: 8 }).map((_, i) => (
+          <div key={i} className="h-44 rounded-xl bg-white/10" />
+        ))}
+      </div>
+      <div className="relative z-10">
+        <div className="mx-auto mb-4 flex h-14 w-14 items-center justify-center rounded-2xl bg-violet-500/15">
+          <Lock className="h-7 w-7 text-violet-400" />
+        </div>
+        <h3 className="mb-2 text-xl font-black text-white">{count} more projections locked</h3>
+        <p className="mx-auto mb-6 max-w-sm text-sm text-white/45">
+          Unlock every Silver → Gold and Gold → Diamond upgrade candidate, full ROI scores, and attribute-level breakdowns — available with a monthly subscription or a one-time season pass.
+        </p>
+        <button
+          onClick={onUnlock}
+          className="inline-flex items-center gap-2 rounded-xl bg-gradient-to-r from-violet-600 to-indigo-600 px-6 py-3 text-sm font-black text-white shadow-lg shadow-violet-900/30 transition hover:from-violet-500 hover:to-indigo-500"
+        >
+          <Lock className="h-4 w-4" /> View Plans
+        </button>
+        <p className="mt-2.5 text-[11px] text-white/25">{priceHint}</p>
+      </div>
+    </div>
+  );
+}
+
+function SpotlightPill({ card, tier, hasAccess }: { card: RuCardSummary; tier: 'diamond' | 'gold'; hasAccess: boolean }) {
+  const rarity = rarityFromOvr(card.ovr) as Rarity;
+  const accent = RARITY_STYLES[rarity].accent;
+  const pillClass = cn(
+    'group flex min-w-[200px] max-w-[220px] flex-shrink-0 flex-col overflow-hidden rounded-xl border border-white/[0.07] bg-white/[0.025] p-3 transition-all duration-200',
+    hasAccess ? 'hover:-translate-y-0.5 hover:border-white/15 hover:bg-white/[0.04] cursor-pointer' : 'cursor-default opacity-70',
+  );
+
+  // Free users: non-interactive div — Going Diamond/Gold cards are not part of the
+  // free teaser set so clicking through would just hit a 403.
+  const Wrapper = hasAccess
+    ? ({ children }: { children: ReactNode }) => <Link href={`/card/${card.uuid}`} className={pillClass}>{children}</Link>
+    : ({ children }: { children: ReactNode }) => <div className={pillClass}>{children}</div>;
+
+  return (
+    <Wrapper>
+      <div className="flex items-center gap-3">
+        {/* Player art */}
+        <div
+          className="relative flex h-[52px] w-[52px] flex-shrink-0 items-end justify-center overflow-hidden rounded-lg"
+          style={{ background: `radial-gradient(80% 80% at 50% 0%, ${accent}28, transparent 80%)` }}
+        >
+          <img src={card.imgSm} alt={card.name} loading="lazy" className="h-[52px] w-auto object-contain" />
+        </div>
+
+        <div className="min-w-0 flex-1">
+          <p className="truncate text-[13px] font-black leading-none" style={{ color: accent }}>
+            {card.name}
+          </p>
+          <p className="mt-0.5 truncate text-[10px] text-white/35">
+            {[card.position, card.teamShort || card.team].filter(Boolean).join(' · ')}
+          </p>
+          <div className="mt-1.5 flex items-center gap-1.5">
+            <RarityBadge rarity={rarity as string} ovr={card.ovr} size={26} />
+            <ChevronRight className="h-2 w-2 flex-shrink-0 text-white/20" />
+            {hasAccess ? (
+              <RarityBadge rarity={tier} ovr={card.projectedOvr} size={26} />
+            ) : (
+              <div className="flex items-center justify-center rounded-full border border-white/10 bg-white/[0.04]" style={{ width: 26, height: 26 }}>
+                <Lock className="h-2.5 w-2.5 text-white/30" />
+              </div>
+            )}
+          </div>
+        </div>
+      </div>
+
+      <div className="mt-2.5 flex items-center justify-between border-t border-white/[0.05] pt-2">
+        {hasAccess ? (
+          <>
+            <span className="inline-flex items-center gap-0.5 text-[11px] font-black text-emerald-400">
+              <TrendingUp className="h-2.5 w-2.5" />+{card.likelyChange}
+            </span>
+            {card.roiPct > 0 && (
+              <span className="text-[11px] font-black tabular-nums text-emerald-300">
+                +{card.roiPct}% ROI
+              </span>
+            )}
+          </>
+        ) : (
+          <span className="inline-flex items-center gap-1 text-[10px] text-white/20">
+            <Lock className="h-2.5 w-2.5" /> Locked
+          </span>
+        )}
+      </div>
+    </Wrapper>
+  );
+}
+
+/** Cards shown free in the grid — biggest movers that aren't already gold/diamond. */
+const FREE_GRID_LIMIT = 6;
+
+function UpgradeSpotlight({
+  cards,
+  hasAccess,
+  onUnlock,
+}: {
+  cards: RuCardSummary[];
+  hasAccess: boolean;
+  onUnlock: () => void;
+}) {
+  const diamonds = useMemo(
+    () =>
+      cards
+        .filter((c) => c.rarity === 'gold' && (c.projectedOvr >= 85 || c.diamondJump) && c.imgSm)
+        .sort((a, b) => b.roiPct - a.roiPct),
+    [cards],
+  );
+  const golds = useMemo(
+    () =>
+      cards
+        .filter((c) => c.rarity === 'silver' && (c.projectedOvr >= 80 || c.goldJump) && c.imgSm)
+        .sort((a, b) => b.roiPct - a.roiPct),
+    [cards],
+  );
+
+  if (diamonds.length === 0 && golds.length === 0) return null;
+
+  return (
+    <div className="mx-auto max-w-[1400px] px-4 pt-5 pb-1">
+      <div className="space-y-4">
+        {/* Gold → Diamond */}
+        {diamonds.length > 0 && (
+          <div>
+            <div className="mb-2.5 flex items-center gap-2">
+              <img src={badgeDiamond} alt="Diamond" className="h-5 w-5 object-contain" />
+              <span className="text-[11px] font-black uppercase tracking-[0.16em] text-sky-400">Going Diamond</span>
+              <span className="ml-1 rounded-full bg-sky-500/15 px-2 py-0.5 text-[10px] font-bold text-sky-400">{diamonds.length}</span>
+            </div>
+            {hasAccess ? (
+              <div className="relative">
+                <div className="pointer-events-none absolute inset-y-0 left-0 z-10 w-8 bg-gradient-to-r from-[#080a0f] to-transparent" />
+                <div className="pointer-events-none absolute inset-y-0 right-0 z-10 w-12 bg-gradient-to-l from-[#080a0f] to-transparent" />
+                <div className="flex gap-3 overflow-x-auto pb-2 scroll-diamond">
+                  {diamonds.map((c) => <SpotlightPill key={c.uuid} card={c} tier="diamond" hasAccess={true} />)}
+                </div>
+              </div>
+            ) : (
+              <LockedStrip tier="diamond" count={diamonds.length} onUnlock={onUnlock} />
+            )}
+          </div>
+        )}
+
+        {/* Silver → Gold */}
+        {golds.length > 0 && (
+          <div>
+            <div className="mb-2.5 flex items-center gap-2">
+              <img src={badgeGold} alt="Gold" className="h-5 w-5 object-contain" />
+              <span className="text-[11px] font-black uppercase tracking-[0.16em] text-amber-400">Going Gold</span>
+              <span className="ml-1 rounded-full bg-amber-500/15 px-2 py-0.5 text-[10px] font-bold text-amber-400">{golds.length}</span>
+            </div>
+            {hasAccess ? (
+              <div className="relative">
+                <div className="pointer-events-none absolute inset-y-0 left-0 z-10 w-8 bg-gradient-to-r from-[#080a0f] to-transparent" />
+                <div className="pointer-events-none absolute inset-y-0 right-0 z-10 w-12 bg-gradient-to-l from-[#080a0f] to-transparent" />
+                <div className="flex gap-3 overflow-x-auto pb-2 scroll-gold">
+                  {golds.map((c) => <SpotlightPill key={c.uuid} card={c} tier="gold" hasAccess={true} />)}
+                </div>
+              </div>
+            ) : (
+              <LockedStrip tier="gold" count={golds.length} onUnlock={onUnlock} />
+            )}
+          </div>
+        )}
+      </div>
+    </div>
+  );
+}
+
+// ── Inline paywall for free logged-in users ──────────────────────────────────
+function DashboardPaywall({ onUpgrade }: { onUpgrade: () => void }) {
+  const [monthlyAmt, setMonthlyAmt] = useState(399);   // $3.99 default
+  const [seasonAmt, setSeasonAmt]   = useState(1999);  // $19.99 default
+
+  useEffect(() => {
+    const base = import.meta.env.BASE_URL.replace(/\/$/, '').replace(/\/[^/]+$/, '');
+    fetch(`${base}/api/stripe/products`)
+      .then((r) => (r.ok ? r.json() : null))
+      .then((body) => {
+        if (!body) return;
+        const all = (body.data ?? []).flatMap((p: any) => p.prices ?? []);
+        // Match by canonical price ID to avoid picking up old/inactive prices.
+        const monthly = all.find((p: any) => p.id === GOLD_PRICE_ID);
+        const season  = all.find((p: any) => p.id === DIAMOND_PRICE_ID);
+        if (monthly) setMonthlyAmt(monthly.unitAmount);
+        if (season)  setSeasonAmt(season.unitAmount);
+      })
+      .catch(() => {});
+  }, []);
+
+  const fmt = (cents: number) => `${(cents / 100).toFixed(2)}`;
+  const savingsPct = Math.round((1 - seasonAmt / (monthlyAmt * 5)) * 100);
+
+  return (
+    <div className="flex flex-col items-center px-4 py-16">
+      {/* Header */}
+      <div className="mb-10 text-center">
+        <div className="mx-auto mb-4 flex h-14 w-14 items-center justify-center rounded-2xl border border-violet-400/20 bg-violet-500/10">
+          <Lock className="h-7 w-7 text-violet-400" />
+        </div>
+        <h2 className="text-2xl font-black text-white sm:text-3xl">Unlock Full Predictions</h2>
+        <p className="mx-auto mt-2 max-w-md text-sm leading-relaxed text-white/45">
+          Every projected OVR, rarity flip, and ROI score — Gold and Diamond unlock the
+          full board before the market reacts.
+        </p>
+      </div>
+
+      {/* Plan cards — 3 columns, buttons pinned to bottom */}
+      <div className="grid w-full max-w-3xl grid-cols-1 items-stretch gap-4 sm:grid-cols-3">
+
+        {/* Free — Current Plan */}
+        <div className="flex flex-col rounded-2xl border border-white/[0.08] bg-white/[0.03] p-6">
+          <div className="mb-2 flex items-center gap-2">
+            <span className="text-[10px] font-black uppercase tracking-[0.18em] text-white/40">Free</span>
+          </div>
+          <div className="mb-5 flex items-baseline gap-1">
+            <span className="text-3xl font-black text-white">$0</span>
+            <span className="text-sm text-white/25">/mo</span>
+          </div>
+          <ul className="mb-6 space-y-2">
+            {[
+              'Top 6 biggest movers per roster update',
+              'Card overview for each mover',
+            ].map((f) => (
+              <li key={f} className="flex items-start gap-2 text-[12px] leading-snug text-white/40">
+                <span className="mt-0.5 flex h-3.5 w-3.5 flex-shrink-0 items-center justify-center rounded-sm bg-white/[0.06] text-[8px] font-black text-white/30">✓</span>
+                {f}
+              </li>
+            ))}
+          </ul>
+          {/* Push button to bottom */}
+          <div className="mt-auto">
+            <div className="w-full rounded-xl border border-white/[0.08] bg-white/[0.04] py-3 text-center text-sm font-bold text-white/30">
+              Current Plan
+            </div>
+          </div>
+        </div>
+
+        {/* Gold — Monthly */}
+        <div className="relative flex flex-col overflow-hidden rounded-2xl border border-amber-400/25 bg-amber-500/[0.05] p-6 transition-all hover:border-amber-400/40">
+          <img src={badgeGold} aria-hidden className="pointer-events-none absolute -right-3 -bottom-3 h-24 w-24 select-none object-contain opacity-[0.07]" />
+          <div className="mb-2 flex items-center gap-2">
+            <img src={badgeGold} alt="Gold" className="h-5 w-5 object-contain" />
+            <span className="text-[10px] font-black uppercase tracking-[0.18em] text-amber-400">Gold</span>
+          </div>
+          <div className="mb-5 flex items-baseline gap-1">
+            <span className="text-3xl font-black text-white">{fmt(monthlyAmt)}</span>
+            <span className="text-sm text-white/35">/mo</span>
+          </div>
+          <ul className="mb-6 space-y-2">
+            {[
+              'Full projection grid — every card, every RU drop',
+              'Silver → Gold and Gold → Diamond candidates ranked by ROI',
+              'Cancel anytime',
+            ].map((f) => (
+              <li key={f} className="flex items-start gap-2 text-[12px] leading-snug text-white/60">
+                <span className="mt-0.5 flex h-3.5 w-3.5 flex-shrink-0 items-center justify-center rounded-sm bg-amber-500/20 text-[8px] font-black text-amber-300">✓</span>
+                {f}
+              </li>
+            ))}
+          </ul>
+          <div className="mt-auto">
+            <button
+              onClick={onUpgrade}
+              className="w-full rounded-xl bg-gradient-to-r from-amber-500 to-yellow-500 py-3 text-sm font-black text-black shadow-lg shadow-amber-900/20 transition hover:from-amber-400 hover:to-yellow-400"
+            >
+              Get Gold Access
+            </button>
+          </div>
+        </div>
+
+        {/* Diamond — Season Pass */}
+        <div className="relative flex flex-col overflow-hidden rounded-2xl border border-sky-400/30 bg-sky-500/[0.05] p-6 transition-all hover:border-sky-400/45">
+          <div className="absolute -top-px right-3 rounded-b-md bg-gradient-to-r from-sky-500 to-indigo-500 px-2.5 py-1 text-[8px] font-black uppercase tracking-widest text-white">Best Value</div>
+          <img src={badgeDiamond} aria-hidden className="pointer-events-none absolute -right-3 -bottom-3 h-24 w-24 select-none object-contain opacity-[0.07]" />
+          <div className="mb-2 flex items-center gap-2 pt-3">
+            <img src={badgeDiamond} alt="Diamond" className="h-5 w-5 object-contain" />
+            <span className="text-[10px] font-black uppercase tracking-[0.18em] text-sky-300">Diamond</span>
+          </div>
+          <div className="mb-1 flex items-baseline gap-1">
+            <span className="text-3xl font-black text-white">{fmt(seasonAmt)}</span>
+            <span className="text-sm text-white/35"> once</span>
+          </div>
+          {savingsPct > 0 && (
+            <p className="mb-4 text-[11px] text-emerald-400">Save {savingsPct}% vs month-to-month</p>
+          )}
+          <ul className="mb-6 space-y-2">
+            {[
+              'Full projection grid — every card, every RU drop',
+              'Silver → Gold and Gold → Diamond candidates ranked by ROI',
+              savingsPct > 0 ? `${savingsPct}% cheaper than paying month-to-month` : 'Best value for the full season',
+              'Valid for the full 2026 The Show season',
+            ].map((f) => (
+              <li key={f} className="flex items-start gap-2 text-[12px] leading-snug text-white/60">
+                <span className="mt-0.5 flex h-3.5 w-3.5 flex-shrink-0 items-center justify-center rounded-sm bg-sky-500/20 text-[8px] font-black text-sky-300">✓</span>
+                {f}
+              </li>
+            ))}
+          </ul>
+          <div className="mt-auto">
+            <button
+              onClick={onUpgrade}
+              className="w-full rounded-xl bg-gradient-to-r from-sky-600 to-indigo-600 py-3 text-sm font-black text-white shadow-lg shadow-sky-900/30 transition hover:from-sky-500 hover:to-indigo-500"
+            >
+              Get Diamond Access
+            </button>
+          </div>
+        </div>
+
+      </div>
+    </div>
+  );
+}
+
+const acq = (c: RuCardSummary) => (c.sellNow > 0 ? c.sellNow : c.buyNow);
+
+const SORTERS: Record<SortKey, (a: RuCardSummary, b: RuCardSummary) => number> = {
+  profit: (a, b) => b.profitPerCard - a.profitPerCard,
+  roi: (a, b) => b.roiPct - a.roiPct,
+  change: (a, b) => b.projectedOvrExact - b.ovr - (a.projectedOvrExact - a.ovr),
+  ovr: (a, b) => b.ovr - a.ovr,
+  cost: (a, b) => acq(a) - acq(b),
+};
+
+
+function FilterSelect({
+  value,
+  onChange,
+  allLabel,
+  options,
+  testid,
+  width = 'w-[130px]',
+}: {
+  value: string;
+  onChange: (v: string) => void;
+  allLabel: string;
+  options: { value: string; label: string }[];
+  testid: string;
+  width?: string;
+}) {
+  return (
+    <Select value={value} onValueChange={onChange}>
+      <SelectTrigger
+        className={cn('h-9 border-white/10 bg-white/[0.03] text-sm', width)}
+        data-testid={testid}
+      >
+        <SelectValue placeholder={allLabel} />
+      </SelectTrigger>
+      <SelectContent>
+        <SelectItem value="all">{allLabel}</SelectItem>
+        {options.map((o) => (
+          <SelectItem key={o.value} value={o.value}>
+            {o.label}
+          </SelectItem>
+        ))}
+      </SelectContent>
+    </Select>
+  );
+}
+
+export function Dashboard() {
+  // Prices, stats and the catalog auto-refresh server-side; poll so the client
+  // picks up fresh numbers without any manual action.
+  const { data, isLoading } = useListRuCards({
+    query: { refetchInterval: 2 * 60 * 1000, refetchIntervalInBackground: true } as never,
+  });
+  const { user, logout } = useAuth();
+
+  // ── Filter state persisted in URL search params ────────────────────────────
+  // This lets filters survive card-detail navigation: clicking a card pushes
+  // /card/:uuid onto the history stack; pressing back restores /predictions?...
+  // so the filters are exactly where the user left them.
+  const rawSearch = useSearch();
+  const [, navigate] = useLocation();
+
+  const params = useMemo(() => new URLSearchParams(rawSearch), [rawSearch]);
+  const search      = params.get('q') ?? '';
+  const position    = params.get('pos') ?? 'all';
+  const team        = params.get('team') ?? 'all';
+  const rarity      = params.get('rarity') ?? 'all';
+  const changeFilter = params.get('chg') ?? 'all';
+  const VALID_SORT = new Set<SortKey>(['profit', 'roi', 'change', 'ovr', 'cost']);
+  const rawSort = params.get('sort') ?? 'profit';
+  const sortKey  = (VALID_SORT.has(rawSort as SortKey) ? rawSort : 'profit') as SortKey;
+  // True only when the user explicitly chose a sort (param present in URL).
+  // When absent, filtered views may auto-switch to OVR for better UX.
+  const sortExplicit = params.has('sort');
+
+  const [authModal, setAuthModal] = useState<'login' | 'register' | null>(null);
+  const [showUpgrade, setShowUpgrade] = useState(false);
+  const { hasAccess, loading: loadingAccess } = useAccess();
+
+  // Local input value — updates immediately so typing feels instant.
+  // Syncs to URL (which drives filtering) after a 200 ms debounce.
+  const [searchInput, setSearchInput] = useState(params.get('q') ?? '');
+
+  // Keep local input in sync when URL changes externally (back/forward, clear filters).
+  const urlQ = params.get('q') ?? '';
+  useEffect(() => { setSearchInput(urlQ); }, [urlQ]);
+
+  // Debounced sync: push to URL only after 200 ms of idle typing.
+  useEffect(() => {
+    if (searchInput === urlQ) return;
+    const id = setTimeout(() => setParam('q', searchInput), 200);
+    return () => clearTimeout(id);
+  }, [searchInput]); // eslint-disable-line react-hooks/exhaustive-deps
+
+  /** Update a single param key, keeping the rest. */
+  function setParam(key: string, value: string) {
+    const next = new URLSearchParams(rawSearch);
+    // Only delete non-sort defaults (sort is always kept so we can distinguish
+    // "user explicitly chose profit" from "default").
+    if (value === '' || value === 'all') {
+      next.delete(key);
+    } else {
+      next.set(key, value);
+    }
+    const qs = next.toString();
+    navigate('/predictions' + (qs ? '?' + qs : ''), { replace: true });
+  }
+
+  const setSearch        = (v: string)  => setParam('q', v);
+  const setPosition      = (v: string)  => setParam('pos', v);
+  const setTeam          = (v: string)  => setParam('team', v);
+  const setRarity        = (v: string)  => setParam('rarity', v);
+  const setChangeFilter  = (v: string)  => setParam('chg', v);
+  const setSortKey       = (v: SortKey) => setParam('sort', v);
+
+  const cards = useMemo(() => data?.cards ?? [], [data]);
+
+  const { positions, teams, rarities } = useMemo(() => {
+    const p = new Set<string>();
+    const t = new Set<string>();
+    const r = new Set<string>();
+    for (const c of cards) {
+      if (c.position) p.add(c.position);
+      if (c.team) t.add(c.team);
+      if (c.rarity) r.add(c.rarity);
+    }
+    // Rank rarities high→low so the dropdown reads Diamond → Common.
+    const order = ['diamond', 'gold', 'silver', 'bronze', 'common'];
+    const rank = (x: string) => (order.indexOf(x) === -1 ? 99 : order.indexOf(x));
+    return {
+      positions: [...p].sort(),
+      teams: [...t].sort(),
+      rarities: [...r].sort((a, b) => rank(a) - rank(b)),
+    };
+  }, [cards]);
+
+  // Deferred filtered list — lets React commit the input/filter UI change
+  // immediately (high-priority) and defer the expensive 1890-card grid
+  // reconciliation to idle time. Input stays snappy; grid catches up within
+  // one frame after the user pauses.
+  const filtered = useMemo(() => {
+    const q = search.trim().toLowerCase();
+    let out = cards.filter((c) => {
+      if (
+        q &&
+        ![c.name, c.team, c.teamShort, c.position]
+          .filter(Boolean)
+          .some((v) => String(v).toLowerCase().includes(q))
+      )
+        return false;
+      if (rarity !== 'all' && c.rarity !== rarity) return false;
+      if (position !== 'all' && c.position !== position) return false;
+      if (team !== 'all' && c.team !== team) return false;
+      return true;
+    });
+    // Change filter
+    if (changeFilter === '3p') out = out.filter(c => c.likelyChange >= 3);
+    else if (changeFilter === '2') out = out.filter(c => c.likelyChange === 2);
+    else if (changeFilter === '1') out = out.filter(c => c.likelyChange === 1);
+    else if (changeFilter === '0') out = out.filter(c => c.likelyChange === 0);
+    else if (changeFilter === '-1') out = out.filter(c => c.likelyChange === -1);
+    else if (changeFilter === '-2')  out = out.filter(c => c.likelyChange === -2);
+    else if (changeFilter === '-3m') out = out.filter(c => c.likelyChange <= -3);
+
+    // Change filters get their own sort: biggest move first, then OVR as
+    // tiebreaker. Upgrades → highest change desc; downgrades → most negative
+    // first (asc); no-change → OVR only. 'all' falls through to the normal
+    // sort logic below.
+    const positiveFilters = new Set(['3p', '2', '1']);
+    const negativeFilters = new Set(['-1', '-2', '-3m']);
+    if (positiveFilters.has(changeFilter)) {
+      return [...out].sort((a, b) => {
+        const cd = b.likelyChange - a.likelyChange;
+        return cd !== 0 ? cd : b.ovr - a.ovr;
+      });
+    }
+    if (negativeFilters.has(changeFilter)) {
+      return [...out].sort((a, b) => {
+        const cd = a.likelyChange - b.likelyChange; // most negative first
+        return cd !== 0 ? cd : b.ovr - a.ovr;
+      });
+    }
+    if (changeFilter === '0') {
+      return [...out].sort((a, b) => b.ovr - a.ovr);
+    }
+
+    // When filtering by name / team / position and the user hasn't explicitly
+    // picked a sort (no `sort` param in URL), default to OVR high → low so
+    // results read highest-rated first. If the user explicitly chose a sort
+    // (even profit), respect it — sortExplicit tracks URL param presence.
+    const usingFilter = q !== '' || team !== 'all' || position !== 'all';
+    const effectiveSort = usingFilter && !sortExplicit ? 'ovr' : sortKey;
+    return [...out].sort(SORTERS[effectiveSort]);
+  }, [cards, search, rarity, position, team, changeFilter, sortKey, sortExplicit]);
+
+  // Windowed rendering — only the first N cards are in the DOM at any time.
+  // When filtered changes (search/filter/sort), reset to the first page so
+  // React never reconciles more than PAGE_SIZE nodes at once. An
+  // IntersectionObserver on a sentinel div at the bottom of the grid
+  // increments visibleCount to load the next batch as the user scrolls.
+  const PAGE_SIZE = 60;
+  const [visibleCount, setVisibleCount] = useState(PAGE_SIZE);
+  const sentinelRef = useRef<HTMLDivElement>(null);
+
+  // Reset to first page whenever the filter result changes.
+  useEffect(() => { setVisibleCount(PAGE_SIZE); }, [filtered]);
+
+  const loadMore = useCallback(() => {
+    setVisibleCount((n) => Math.min(n + PAGE_SIZE, filtered.length));
+  }, [filtered.length]);
+
+  useEffect(() => {
+    const el = sentinelRef.current;
+    if (!el) return;
+    const obs = new IntersectionObserver(
+      (entries) => { if (entries[0].isIntersecting) loadMore(); },
+      { rootMargin: '300px' },
+    );
+    obs.observe(el);
+    return () => obs.disconnect();
+  }, [loadMore]);
+
+  const visibleCards = filtered.slice(0, visibleCount);
+  const hasMore = visibleCount < filtered.length;
+
+  const resetFilters = () => {
+    navigate('/predictions', { replace: true });
+  };
+
+  const filtersActive =
+    search !== '' || position !== 'all' ||
+    team !== 'all' || rarity !== 'all' || changeFilter !== 'all' || sortExplicit;
+
+  const gridClass = 'grid grid-cols-1 gap-5 sm:grid-cols-2 lg:grid-cols-3 xl:grid-cols-4';
+
+  return (
+    <div className="relative min-h-[100dvh] bg-[#080a0f] text-white">
+      {/* Ambient glow */}
+      <div className="pointer-events-none fixed inset-x-0 top-0 h-96 bg-[radial-gradient(65%_100%_at_50%_0%,rgba(56,189,248,0.07),transparent)]" />
+
+      {/* Sticky command bar — the menu row and the controls row live in ONE
+          sticky, near-opaque blurred layer so cards never show through and there
+          is no seam between the rows. */}
+      <div className="sticky top-0 z-40 border-b border-white/[0.07] bg-[#070a10]/92 shadow-lg shadow-black/40 backdrop-blur-xl">
+        <div className="flex h-14 w-full items-center justify-between gap-3 px-4">
+          {/* Menu + live badge */}
+          <div className="flex min-w-0 items-center gap-3">
+            <HamburgerMenu onRequestAuth={setAuthModal} />
+            <span className="hidden items-center gap-1 rounded-full border border-emerald-400/30 bg-emerald-400/10 px-2 py-0.5 text-[10px] font-semibold uppercase tracking-wider text-emerald-400 sm:inline-flex">
+              <span className="h-1.5 w-1.5 animate-pulse rounded-full bg-emerald-400" />
+              Live Series
+            </span>
+          </div>
+
+          <div className="flex items-center gap-2">
+            <span className="hidden items-center gap-1.5 text-xs text-white/35 lg:flex">
+              <RefreshCw className="h-3 w-3 text-emerald-400/70" />
+              Auto-updated · Next RU ~{formatDateShort(data?.nextRuDate)}
+            </span>
+
+            {/* Auth */}
+            {user ? (
+              <div className="flex items-center gap-1.5 pl-1">
+                <span className="hidden items-center gap-1.5 rounded-lg border border-white/[0.07] bg-white/[0.03] px-2.5 py-1 text-xs font-medium text-white/70 sm:flex">
+                  <User className="h-3 w-3 text-sky-400" />
+                  {user.name}
+                </span>
+                <button onClick={logout}
+                  className="rounded-lg px-2.5 py-1 text-xs text-white/35 transition-colors hover:text-white/60">
+                  Sign out
+                </button>
+              </div>
+            ) : (
+              <div className="flex items-center gap-1.5 pl-1">
+                <button onClick={() => setAuthModal('login')}
+                  className="inline-flex items-center gap-1 rounded-lg px-2.5 py-1 text-xs text-white/50 transition-colors hover:text-white/80">
+                  <LogIn className="h-3 w-3" /> Sign in
+                </button>
+                <button onClick={() => setAuthModal('register')}
+                  className="rounded-lg bg-sky-500/15 border border-sky-400/30 px-2.5 py-1 text-xs font-semibold text-sky-400 transition-all hover:bg-sky-500/25">
+                  Sign up
+                </button>
+              </div>
+            )}
+          </div>
+        </div>
+
+        {/* Controls row — only shown to paying users */}
+        <div className={`mx-auto max-w-[1400px] border-t border-white/[0.05] px-4 py-3 ${!hasAccess ? 'hidden' : ''}`}>
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            {/* Search */}
+            <div className="relative min-w-[180px] max-w-xs flex-1">
+              <Search className="pointer-events-none absolute left-3 top-1/2 h-3.5 w-3.5 -translate-y-1/2 text-white/30" />
+              <Input
+                value={searchInput}
+                onChange={(e) => setSearchInput(e.target.value)}
+                placeholder="Search player, team…"
+                className="h-9 border-white/10 bg-white/[0.03] pl-8 text-sm placeholder:text-white/30 focus-visible:ring-sky-400/50"
+                data-testid="input-search"
+              />
+            </div>
+
+            <div className="flex items-center gap-3">
+              <span className="whitespace-nowrap text-xs text-white/40" data-testid="text-count">
+                {filtered.length} of {cards.length}
+              </span>
+              <Select value={sortKey} onValueChange={(v) => setSortKey(v as SortKey)}>
+                <SelectTrigger
+                  className="h-9 w-[165px] border-white/10 bg-white/[0.03] text-sm"
+                  data-testid="select-sort"
+                >
+                  <SelectValue />
+                </SelectTrigger>
+                <SelectContent>
+                  {(Object.keys(SORT_LABELS) as SortKey[]).map((k) => (
+                    <SelectItem key={k} value={k}>
+                      {SORT_LABELS[k]}
+                    </SelectItem>
+                  ))}
+                </SelectContent>
+              </Select>
+            </div>
+          </div>
+
+          {/* Secondary filter selects */}
+          <div className="mt-2.5 flex flex-wrap items-center gap-2">
+
+            <FilterSelect
+              value={changeFilter}
+              onChange={setChangeFilter}
+              allLabel="All changes"
+              testid="select-change"
+              options={[
+                { value: '3p',  label: '+3 or more' },
+                { value: '2',   label: '+2' },
+                { value: '1',   label: '+1' },
+                { value: '0',   label: 'No change' },
+                { value: '-1',  label: '−1' },
+                { value: '-2',  label: '−2' },
+                { value: '-3m', label: '−3 or worse' },
+              ]}
+            />
+            <FilterSelect
+              value={rarity}
+              onChange={setRarity}
+              allLabel="All rarities"
+              testid="select-rarity"
+              options={rarities.map((r) => ({
+                value: r,
+                label: r.charAt(0).toUpperCase() + r.slice(1),
+              }))}
+            />
+            <FilterSelect
+              value={position}
+              onChange={setPosition}
+              allLabel="All positions"
+              testid="select-position"
+              options={positions.map((p) => ({ value: p, label: p }))}
+            />
+            <FilterSelect
+              value={team}
+              onChange={setTeam}
+              allLabel="All teams"
+              testid="select-team"
+              options={teams.map((t) => ({ value: t, label: t }))}
+            />
+            {filtersActive && (
+              <button
+                onClick={resetFilters}
+                data-testid="button-clear-filters"
+                className="inline-flex h-8 items-center gap-1.5 rounded-lg border border-sky-400/25 bg-sky-500/[0.06] px-3 text-xs font-medium text-sky-400 whitespace-nowrap transition-colors hover:bg-sky-500/15"
+              >
+                <SearchX className="h-3 w-3" />
+                Clear filters
+              </button>
+            )}
+          </div>
+        </div>
+      </div>
+
+      {/* Upgrade spotlight — only for paying users, hidden while filters active */}
+      {hasAccess && !isLoading && !filtersActive && (
+        <UpgradeSpotlight cards={cards} hasAccess={true} onUnlock={() => setShowUpgrade(true)} />
+      )}
+
+      {/* Card grid — paywall for free/guest, full grid for subscribers */}
+      <main className="mx-auto max-w-[1400px] px-4 pb-16 pt-4">
+        {loadingAccess || isLoading ? (
+          /* Loading skeleton */
+          <div className={gridClass}>
+            {Array.from({ length: 12 }).map((_, i) => (
+              <div key={i} className="h-[520px] animate-pulse rounded-2xl bg-white/[0.03]" />
+            ))}
+          </div>
+        ) : !hasAccess ? (
+          /* Free / unauthenticated — full inline paywall */
+          <DashboardPaywall onUpgrade={() => setShowUpgrade(true)} />
+        ) : filtered.length === 0 ? (
+          <div className="flex flex-col items-center justify-center py-24 text-center">
+            <SearchX className="mb-3 h-10 w-10 text-white/20" />
+            <p className="text-sm text-white/40">No cards match those filters.</p>
+            <button
+              onClick={resetFilters}
+              className="mt-2 text-xs text-sky-400 hover:text-sky-300"
+              data-testid="button-reset-filters"
+            >
+              Clear filters
+            </button>
+          </div>
+        ) : (
+          /* Subscribers see every card matching filters */
+          <>
+            <div className={gridClass}>
+              {visibleCards.map((card) => (
+                <LiveSeriesCard key={card.uuid} card={card} hasAccess={true} />
+              ))}
+            </div>
+            {/* Sentinel — IntersectionObserver fires loadMore when this enters view */}
+            {hasMore && (
+              <div ref={sentinelRef} className="flex items-center justify-center py-8">
+                <div className="h-6 w-6 animate-spin rounded-full border-2 border-white/10 border-t-sky-400" />
+              </div>
+            )}
+          </>
+        )}
+      </main>
+
+      {/* Auth modal */}
+      {authModal && <AuthModal initialMode={authModal} onClose={() => setAuthModal(null)} />}
+      {/* Upgrade / season pass modal */}
+      {showUpgrade && <UpgradeModal open={showUpgrade} onClose={() => setShowUpgrade(false)} />}
+    </div>
+  );
+}

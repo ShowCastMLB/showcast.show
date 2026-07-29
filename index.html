@@ -1,0 +1,144 @@
+import { QueryClient, QueryClientProvider } from '@tanstack/react-query';
+import { Toaster } from '@/components/ui/toaster';
+import { TooltipProvider } from '@/components/ui/tooltip';
+import { Toaster as SonnerToaster, toast } from 'sonner';
+import NotFound from '@/pages/not-found';
+import { Route, Switch, Router as WouterRouter, useLocation } from 'wouter';
+import { Home } from '@/pages/Home';
+import { Dashboard } from '@/pages/Dashboard';
+import { CardDetail } from '@/pages/CardDetail';
+import { ResetPassword } from '@/pages/ResetPassword';
+import { Account } from '@/pages/Account';
+import { Tracker } from '@/pages/Tracker';
+import { AuthProvider } from '@/contexts/AuthContext';
+import { RequireAuth } from '@/components/RequireAuth';
+import { useEffect, useRef } from 'react';
+
+const queryClient = new QueryClient({
+  defaultOptions: {
+    queries: {
+      retry: 1,
+      refetchOnWindowFocus: true,
+      staleTime: 0,
+    },
+  },
+});
+
+const API_BASE = import.meta.env.BASE_URL.replace(/\/$/, '').replace(/\/[^/]+$/, '');
+
+/**
+ * Detects ?checkout=success after returning from Stripe.
+ * 1. Immediately calls /api/stripe/sync-me to force a Stripe→DB sync.
+ * 2. Polls /api/stripe/access every 2 s until hasAccess=true (max 30 s).
+ * 3. Shows a success toast and cleans the URL param.
+ */
+function CheckoutSuccessHandler() {
+  const ranRef = useRef(false);
+
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    if (!params.get('checkout')) return;
+    if (ranRef.current) return;
+    ranRef.current = true;
+
+    // Strip the param immediately so back/refresh doesn't re-trigger
+    const clean = window.location.pathname;
+    window.history.replaceState({}, '', clean);
+
+    const token = localStorage.getItem('ru_auth_token');
+    if (!token) return;
+
+    const headers = { Authorization: `Bearer ${token}`, 'Content-Type': 'application/json' };
+
+    // Step 1: force a sync right away
+    fetch(`${API_BASE}/api/stripe/sync-me`, { method: 'POST', headers }).catch(() => null);
+
+    // Step 2: poll until hasAccess=true (max 15 attempts × 2 s = 30 s)
+    let attempts = 0;
+    const maxAttempts = 15;
+    const id = setInterval(async () => {
+      attempts++;
+      try {
+        const r = await fetch(`${API_BASE}/api/stripe/access`, { headers });
+        const data = await r.json();
+        if (data.hasAccess) {
+          clearInterval(id);
+          toast.success('🎉 You\'re all set! Welcome to Showcast.', {
+            description: 'Full predictions and tracker access unlocked.',
+            duration: 6000,
+          });
+          // Force a full page reload so every hook re-reads the new plan type
+          window.location.reload();
+        }
+      } catch { /* ignore */ }
+      if (attempts >= maxAttempts) {
+        clearInterval(id);
+        // Access still not showing — prompt a manual refresh
+        toast.info('Subscription confirmed! Refresh if content is still locked.', { duration: 8000 });
+      }
+    }, 2000);
+
+    return () => clearInterval(id);
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+
+  return null;
+}
+
+/**
+ * Detects ?reset_token= on any page load and redirects into the reset-password
+ * route. The email link points to /?reset_token=xxx (root is always served by
+ * the static handler); this component bridges it to the SPA route.
+ */
+function ResetTokenRedirect() {
+  const [, navigate] = useLocation();
+  useEffect(() => {
+    const params = new URLSearchParams(window.location.search);
+    const token = params.get('reset_token');
+    if (token) {
+      // Strip the query param from the URL then navigate into the SPA route.
+      window.history.replaceState({}, '', window.location.pathname);
+      navigate(`/reset-password?token=${encodeURIComponent(token)}`);
+    }
+  }, []); // eslint-disable-line react-hooks/exhaustive-deps
+  return null;
+}
+
+function Router() {
+  return (
+    <>
+      <ResetTokenRedirect />
+      <CheckoutSuccessHandler />
+      <Switch>
+        <Route path="/" component={Home} />
+        <Route path="/predictions">{() => <RequireAuth><Dashboard /></RequireAuth>}</Route>
+        <Route path="/card/:uuid">{(params) => <RequireAuth><CardDetail uuid={params.uuid} /></RequireAuth>}</Route>
+        <Route path="/reset-password" component={ResetPassword} />
+        <Route path="/account">{() => <RequireAuth><Account /></RequireAuth>}</Route>
+        <Route path="/tracker">{() => <RequireAuth><Tracker /></RequireAuth>}</Route>
+        <Route component={NotFound} />
+      </Switch>
+    </>
+  );
+}
+
+function App() {
+  useEffect(() => {
+    document.documentElement.classList.add('dark');
+  }, []);
+
+  return (
+    <QueryClientProvider client={queryClient}>
+      <AuthProvider>
+        <TooltipProvider>
+          <WouterRouter base={import.meta.env.BASE_URL.replace(/\/$/, '')}>
+            <Router />
+          </WouterRouter>
+          <Toaster />
+          <SonnerToaster position="bottom-right" theme="dark" />
+        </TooltipProvider>
+      </AuthProvider>
+    </QueryClientProvider>
+  );
+}
+
+export default App;

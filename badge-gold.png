@@ -1,0 +1,192 @@
+/**
+ * Account page — profile info + membership status.
+ * Accessible from the hamburger menu when signed in.
+ */
+import { useState } from 'react';
+import { useLocation } from 'wouter';
+import { User, Mail, Calendar, Crown, ArrowLeft, CheckCircle2, ExternalLink, Loader2, AlertCircle } from 'lucide-react';
+import { useAuth } from '@/contexts/AuthContext';
+import { useAccess } from '@/hooks/useAccess';
+
+const PLAN_META = {
+  free:        { label: 'Common',             sub: 'Free',         color: 'text-white/50',   bg: 'bg-white/[0.06]',      border: 'border-white/10' },
+  monthly:     { label: 'Gold',               sub: 'Monthly',      color: 'text-amber-400',  bg: 'bg-amber-500/[0.08]',  border: 'border-amber-400/30' },
+  season_pass: { label: 'Diamond',            sub: 'Season Pass',  color: 'text-sky-300',    bg: 'bg-sky-500/[0.07]',    border: 'border-sky-400/30' },
+  admin:       { label: 'Diamond',            sub: 'Admin',        color: 'text-violet-400', bg: 'bg-violet-500/[0.07]', border: 'border-violet-400/30' },
+};
+
+function formatDate(iso?: string) {
+  if (!iso) return '—';
+  return new Date(iso).toLocaleDateString('en-US', { month: 'long', day: 'numeric', year: 'numeric' });
+}
+
+export function Account() {
+  const { user, token } = useAuth();
+  const { planType } = useAccess();
+  const [, navigate] = useLocation();
+  const plan = PLAN_META[planType] ?? PLAN_META.free;
+  const [portalLoading, setPortalLoading] = useState(false);
+  const [portalError, setPortalError] = useState('');
+
+  async function openBillingPortal() {
+    setPortalLoading(true);
+    setPortalError('');
+    try {
+      const base = import.meta.env.BASE_URL.replace(/\/$/, '').replace(/\/[^/]+$/, '');
+      const res = await fetch(`${base}/api/stripe/portal`, {
+        method: 'POST',
+        headers: { Authorization: `Bearer ${token}` },
+      });
+      const body = await res.json();
+      if (body.url) {
+        window.location.href = body.url;
+      } else {
+        setPortalError(body.error ?? 'Could not open billing portal. Try again.');
+      }
+    } catch {
+      setPortalError('Network error. Please try again.');
+    } finally {
+      setPortalLoading(false);
+    }
+  }
+
+  return (
+    <div className="min-h-screen bg-[#06090f] text-white">
+      {/* Top bar */}
+      <div className="sticky top-0 z-10 flex items-center gap-3 border-b border-white/[0.06] bg-[#06090f]/90 px-4 py-4 backdrop-blur-md">
+        <button
+          onClick={() => navigate('/')}
+          className="inline-flex h-9 w-9 items-center justify-center rounded-xl border border-white/10 bg-white/[0.04] text-white/60 transition hover:bg-white/[0.08] hover:text-white"
+        >
+          <ArrowLeft className="h-4 w-4" />
+        </button>
+        <span className="text-[15px] font-black uppercase tracking-wider text-white/80">
+          Account
+        </span>
+      </div>
+
+      <div className="mx-auto max-w-lg space-y-4 px-4 py-6">
+
+        {/* ── Profile Information ─────────────────────────────── */}
+        <div className="rounded-2xl border border-white/[0.08] bg-white/[0.03] overflow-hidden">
+          {/* Card header */}
+          <div className="flex items-center gap-2.5 border-b border-white/[0.06] px-5 py-4">
+            <User className="h-4 w-4 text-sky-400" />
+            <div>
+              <p className="text-[13px] font-black text-sky-400">Profile Information</p>
+              <p className="text-[11px] text-white/30">Your account details</p>
+            </div>
+          </div>
+
+          <div className="divide-y divide-white/[0.05]">
+            {/* Name */}
+            <div className="flex items-start gap-4 px-5 py-4">
+              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-white/[0.05]">
+                <User className="h-4 w-4 text-white/40" />
+              </div>
+              <div>
+                <p className="text-[11px] text-white/35 mb-0.5">Name</p>
+                <p className="text-[15px] font-semibold text-white">{user?.name ?? '—'}</p>
+              </div>
+            </div>
+
+            {/* Email */}
+            <div className="flex items-start gap-4 px-5 py-4">
+              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-white/[0.05]">
+                <Mail className="h-4 w-4 text-white/40" />
+              </div>
+              <div className="min-w-0">
+                <p className="text-[11px] text-white/35 mb-0.5">Email</p>
+                <div className="flex flex-wrap items-center gap-2">
+                  <p className="text-[15px] font-semibold text-white break-all">{user?.email ?? '—'}</p>
+                  <span className="inline-flex items-center gap-1 rounded-full bg-emerald-500/15 px-2 py-0.5 text-[10px] font-bold text-emerald-400">
+                    <CheckCircle2 className="h-3 w-3" /> Verified
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            {/* Member Since */}
+            <div className="flex items-start gap-4 px-5 py-4">
+              <div className="flex h-9 w-9 shrink-0 items-center justify-center rounded-xl bg-white/[0.05]">
+                <Calendar className="h-4 w-4 text-white/40" />
+              </div>
+              <div>
+                <p className="text-[11px] text-white/35 mb-0.5">Member Since</p>
+                <p className="text-[15px] font-semibold text-white">{formatDate(user?.createdAt)}</p>
+              </div>
+            </div>
+          </div>
+        </div>
+
+        {/* ── Membership Status ───────────────────────────────── */}
+        <div className="rounded-2xl border border-white/[0.08] bg-white/[0.03] overflow-hidden">
+          {/* Card header */}
+          <div className="flex items-center gap-2.5 border-b border-white/[0.06] px-5 py-4">
+            <Crown className="h-4 w-4 text-amber-400" />
+            <div>
+              <p className="text-[13px] font-black text-amber-400">Membership Status</p>
+              <p className="text-[11px] text-white/30">Your current membership tier</p>
+            </div>
+          </div>
+
+          <div className="px-5 py-4">
+            <div className={`flex items-center justify-between rounded-xl border px-4 py-3.5 ${plan.bg} ${plan.border}`}>
+              <div className="flex items-center gap-3">
+                <Crown className={`h-5 w-5 ${plan.color}`} />
+                <div>
+                  <p className="text-[11px] text-white/35">Current Tier</p>
+                  <p className={`text-[15px] font-black ${plan.color}`}>
+                    {plan.label}
+                    <span className="ml-1.5 text-[11px] font-semibold text-white/40">· {plan.sub}</span>
+                  </p>
+                </div>
+              </div>
+              <span className="rounded-full bg-emerald-500/20 px-3 py-1 text-[11px] font-black uppercase tracking-wide text-emerald-400">
+                Active
+              </span>
+            </div>
+
+            {planType === 'free' && (
+              <p className="mt-3 text-center text-[12px] text-white/30">
+                Upgrade from the{' '}
+                <button
+                  onClick={() => navigate('/')}
+                  className="text-sky-400 underline-offset-2 hover:underline"
+                >
+                  home page
+                </button>{' '}
+                to unlock full projections.
+              </p>
+            )}
+
+            {planType === 'monthly' && (
+              <div className="mt-3 border-t border-white/[0.06] pt-3">
+                <button
+                  onClick={openBillingPortal}
+                  disabled={portalLoading}
+                  className="flex w-full items-center justify-center gap-2 rounded-xl border border-white/10 bg-white/[0.04] py-3 text-[13px] font-semibold text-white/60 transition hover:bg-white/[0.07] hover:text-white disabled:opacity-50"
+                >
+                  {portalLoading
+                    ? <><Loader2 className="h-4 w-4 animate-spin" /> Opening billing portal…</>
+                    : <><ExternalLink className="h-4 w-4" /> Manage Billing / Cancel Subscription</>
+                  }
+                </button>
+                {portalError && (
+                  <div className="mt-2 flex items-center gap-1.5 rounded-lg border border-rose-400/20 bg-rose-400/5 px-3 py-2 text-[11px] text-rose-400">
+                    <AlertCircle className="h-3.5 w-3.5 shrink-0" />
+                    {portalError}
+                  </div>
+                )}
+                <p className="mt-2 text-center text-[11px] text-white/25">
+                  Cancel anytime · access stays active until end of billing period
+                </p>
+              </div>
+            )}
+          </div>
+        </div>
+
+      </div>
+    </div>
+  );
+}

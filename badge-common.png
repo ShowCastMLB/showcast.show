@@ -1,0 +1,532 @@
+import { Link, useLocation } from 'wouter';
+import { ArrowLeft, TrendingUp, TrendingDown, Minus, Sparkles, Lock } from 'lucide-react';
+import { useSeasonConfig } from '@/hooks/useSeasonConfig';
+import { useAccess } from '@/hooks/useAccess';
+import { StubIcon } from '@/components/StubIcon';
+import { RarityBadge } from '@/components/RarityBadge';
+import { useGetRuCard } from '@workspace/api-client-react';
+import type { RuStatLine, RuSplitLine, RuAttrProjection } from '@workspace/api-client-react';
+import {
+  rarityStyle,
+  rarityFromOvr,
+  formatStubs,
+  formatSignedStubs,
+  formatOvrChange,
+  formatDateShort,
+  fmtAvg,
+  fmtRate,
+  fmt2,
+  fmt1,
+  fmtInt,
+  TREND_STYLE,
+  type Trend,
+} from '@/lib/market';
+import { cn } from '@/lib/utils';
+
+const TREND_ICON = { up: TrendingUp, down: TrendingDown, stable: Minus } as const;
+
+// ── Stat display helpers ─────────────────────────────────────────────────────
+
+function StatCell({ label, value }: { label: string; value: string }) {
+  return (
+    <div className="flex flex-col items-center gap-0.5 text-center">
+      <span className="text-[10px] font-medium uppercase tracking-wide text-white/40">{label}</span>
+      <span className="text-sm font-bold tabular-nums text-white">{value}</span>
+    </div>
+  );
+}
+
+function HitterStatGrid({ s }: { s: RuStatLine }) {
+  return (
+    <div className="grid grid-cols-5 gap-x-2 gap-y-3 sm:grid-cols-10">
+      <StatCell label="PA" value={fmtInt(s.pa)} />
+      <StatCell label="AB" value={fmtInt(s.ab)} />
+      <StatCell label="HR" value={fmtInt(s.hr)} />
+      <StatCell label="RBI" value={fmtInt(s.rbi)} />
+      <StatCell label="BB" value={fmtInt(s.bb)} />
+      <StatCell label="SO" value={fmtInt(s.so)} />
+      <StatCell label="AVG" value={fmtAvg(s.avg)} />
+      <StatCell label="OBP" value={fmtAvg(s.obp)} />
+      <StatCell label="SLG" value={fmtAvg(s.slg)} />
+      <StatCell label="OPS" value={fmtAvg(s.ops)} />
+    </div>
+  );
+}
+
+function PitcherStatGrid({ s }: { s: RuStatLine }) {
+  return (
+    <div className="grid grid-cols-4 gap-x-2 gap-y-3 sm:grid-cols-8">
+      <StatCell label="G" value={fmtInt(s.games)} />
+      <StatCell label="IP" value={fmt1(s.ip)} />
+      <StatCell label="ERA" value={fmt2(s.era)} />
+      <StatCell label="WHIP" value={fmt2(s.whip)} />
+      <StatCell label="K/9" value={fmt1(s.k9)} />
+      <StatCell label="H/9" value={fmt1(s.h9)} />
+      <StatCell label="BB/9" value={fmt1(s.bb9)} />
+      <StatCell label="HR/9" value={fmt2(s.hr9)} />
+    </div>
+  );
+}
+
+// Splits use same columns as season — PA AB HR RBI BB SO AVG OBP SLG OPS
+// (extended fields populated on re-bake; gracefully show — if absent)
+function HitterSplitGrid({ s }: { s: RuSplitLine }) {
+  return (
+    <div className="grid grid-cols-5 gap-x-2 gap-y-3 sm:grid-cols-10">
+      <StatCell label="PA"  value={fmtInt(s.pa)} />
+      <StatCell label="AB"  value={fmtInt(s.ab)} />
+      <StatCell label="HR"  value={fmtInt(s.hr)} />
+      <StatCell label="RBI" value={fmtInt(s.rbi)} />
+      <StatCell label="BB"  value={fmtInt(s.bb)} />
+      <StatCell label="SO"  value={fmtInt(s.so)} />
+      <StatCell label="AVG" value={fmtAvg(s.avg)} />
+      <StatCell label="OBP" value={fmtAvg(s.obp)} />
+      <StatCell label="SLG" value={fmtAvg(s.slg)} />
+      <StatCell label="OPS" value={fmtAvg(s.ops)} />
+    </div>
+  );
+}
+
+function PitcherSplitGrid({ s }: { s: RuSplitLine }) {
+  return (
+    <div className="grid grid-cols-4 gap-x-2 gap-y-3 sm:grid-cols-4">
+      <StatCell label="IP"   value={fmt1(s.ip)} />
+      <StatCell label="K/9"  value={fmt1(s.k9)} />
+      <StatCell label="H/9"  value={fmt1(s.h9)} />
+      <StatCell label="BB/9" value={fmt1(s.bb9)} />
+    </div>
+  );
+}
+
+// ── Attribute change card ─────────────────────────────────────────────────────
+
+function AttrCard({ attr, up }: { attr: RuAttrProjection; up: boolean }) {
+  return (
+    <div className="rounded-xl border border-white/[0.06] bg-white/[0.02] p-3">
+      <div className="flex items-center justify-between gap-1">
+        <span className="text-[10px] font-semibold uppercase tracking-wide text-white/40">
+          {attr.label}
+        </span>
+        <span
+          className={cn(
+            'rounded-md px-1.5 py-0.5 text-xs font-bold tabular-nums',
+            up ? 'bg-emerald-500/20 text-emerald-400' : 'bg-rose-500/20 text-rose-400',
+          )}
+        >
+          {attr.delta > 0 ? `+${attr.delta}` : attr.delta}
+        </span>
+      </div>
+      <div className="mt-2 flex items-baseline gap-1.5">
+        <span className="text-base text-white/35 tabular-nums">{attr.current}</span>
+        <span className="text-white/20 text-xs">→</span>
+        <span className={cn('text-2xl font-black leading-none tabular-nums', up ? 'text-emerald-300' : 'text-rose-300')}>
+          {attr.projected}
+        </span>
+      </div>
+      {attr.statValue != null && attr.statStr && attr.statStr !== '—' && (
+        <div className="mt-1.5 flex items-center gap-1">
+          <span className="text-[9px] uppercase tracking-wide text-white/25">{attr.statUnit}</span>
+          <span className={cn(
+            'text-[10px] font-semibold tabular-nums',
+            up ? 'text-emerald-400/70' : 'text-rose-400/70',
+          )}>
+            {attr.statStr}
+          </span>
+        </div>
+      )}
+    </div>
+  );
+}
+
+// ── Stat section wrapper (dark box with teal header) ─────────────────────────
+
+function StatSection({ title, children }: { title: string; children: React.ReactNode }) {
+  return (
+    <div className="overflow-hidden rounded-xl border border-white/[0.06]">
+      <div className="bg-[#0b3a52] px-4 py-2.5">
+        <h3 className="text-sm font-semibold text-white">{title}</h3>
+      </div>
+      <div className="bg-[#0d1621] p-4">{children}</div>
+    </div>
+  );
+}
+
+// ── Shell ────────────────────────────────────────────────────────────────────
+
+function Shell({ children }: { children: React.ReactNode }) {
+  const [, navigate] = useLocation();
+
+  function handleBack() {
+    // Only pop browser history when the previous entry is from the same origin
+    // (i.e. the user navigated here from within the app). This prevents sending
+    // deep-link visitors to an external site on back. If the referrer is missing
+    // or cross-origin, fall straight to /predictions.
+    const referrer = document.referrer;
+    const sameOrigin =
+      referrer !== '' &&
+      (() => {
+        try {
+          return new URL(referrer).origin === window.location.origin;
+        } catch {
+          return false;
+        }
+      })();
+    if (sameOrigin) {
+      window.history.back();
+    } else {
+      navigate('/predictions');
+    }
+  }
+
+  return (
+    <div className="relative min-h-[100dvh] bg-[#0a0c10] text-white">
+      <div className="pointer-events-none fixed inset-x-0 top-0 h-64 bg-[radial-gradient(60%_100%_at_50%_0%,rgba(56,189,248,0.06),transparent)]" />
+      <header className="sticky top-0 z-20 border-b border-white/[0.06] bg-[#0a0c10]/80 backdrop-blur-xl">
+        <div className="mx-auto flex h-14 max-w-[1200px] items-center px-4">
+          <button
+            onClick={handleBack}
+            className="inline-flex items-center gap-1.5 text-sm text-white/50 transition-colors hover:text-white"
+            data-testid="link-back"
+          >
+            <ArrowLeft className="h-4 w-4" /> Back
+          </button>
+        </div>
+      </header>
+      <main className="mx-auto max-w-[1200px] px-4 pb-20 pt-6">{children}</main>
+    </div>
+  );
+}
+
+// ── Main page ────────────────────────────────────────────────────────────────
+
+export function CardDetail({ uuid }: { uuid?: string }) {
+  // Call ALL hooks unconditionally before any early returns (Rules of Hooks)
+  const { hasAccess } = useAccess();
+  const { data: card, isLoading, isError, error } = useGetRuCard(uuid ?? '', {
+    query: { refetchInterval: 2 * 60 * 1000, refetchIntervalInBackground: true } as never,
+  });
+  // canViewProjection: paying subscriber OR free user whose card is in the teaser set
+  // (server stamps isFreeTeaser=true on teaser card detail responses for free accounts)
+  const season = useSeasonConfig();
+
+  if (isLoading) {
+    return (
+      <Shell>
+        <div className="grid gap-6 md:grid-cols-[380px_1fr]">
+          <div className="space-y-4">
+            <div className="h-56 animate-pulse rounded-2xl bg-white/[0.04]" />
+            <div className="h-40 animate-pulse rounded-2xl bg-white/[0.03]" />
+            <div className="h-48 animate-pulse rounded-2xl bg-white/[0.03]" />
+          </div>
+          <div className="space-y-4">
+            <div className="h-36 animate-pulse rounded-2xl bg-white/[0.04]" />
+            <div className="h-32 animate-pulse rounded-2xl bg-white/[0.03]" />
+          </div>
+        </div>
+      </Shell>
+    );
+  }
+
+  // 403 = free user hit a non-teaser card — show upgrade wall instead of generic error
+  const is403 = isError && (error as { status?: number })?.status === 403;
+
+  if (is403) {
+    return (
+      <Shell>
+        <div className="flex flex-col items-center justify-center py-24 text-center gap-4">
+          <Lock className="h-10 w-10 text-violet-400/60" />
+          <div>
+            <p className="text-lg font-black text-white">Projection locked</p>
+            <p className="mt-1 max-w-xs text-sm text-white/50">
+              Full card projections are part of Showcast Diamond Access. Upgrade to unlock every card.
+            </p>
+          </div>
+          <Link
+            href="/predictions"
+            className="rounded-full bg-violet-600 px-5 py-2 text-sm font-bold text-white hover:bg-violet-500 transition-colors"
+          >
+            See what's free →
+          </Link>
+        </div>
+      </Shell>
+    );
+  }
+
+  if (isError || !card) {
+    return (
+      <Shell>
+        <div className="flex flex-col items-center justify-center py-24 text-center">
+          <p className="text-sm text-white/50">This card could not be found.</p>
+          <Link href="/predictions" className="mt-2 text-sky-400 hover:text-sky-300">
+            Return to the board
+          </Link>
+        </div>
+      </Shell>
+    );
+  }
+
+  // Free teaser cards: server stamps isFreeTeaser=true so projections are shown
+  const canViewProjection = hasAccess || !!card.isFreeTeaser;
+
+  const { accent } = rarityStyle(card.ovr);
+  const safeTrend = (card.trend in TREND_ICON ? card.trend : 'stable') as Trend;
+  const ts = TREND_STYLE[safeTrend];
+  const TrendIcon = TREND_ICON[safeTrend];
+  const profitUp = card.profitPerCard > 0;
+  const hasRange = card.rangeChange !== card.likelyChange && card.chanceOfRange > 0;
+  const positions = [card.position, card.secondaryPositions].filter(Boolean).join(', ');
+
+  const upgrades = card.attrProjections.filter((a) => a.delta > 0);
+  const downgrades = card.attrProjections.filter((a) => a.delta < 0);
+
+  const sampleCount = card.isHitter
+    ? (card.season as { pa?: number } | null)?.pa
+    : (card.season as { ip?: number } | null)?.ip;
+  const sampleLabel = card.isHitter ? 'PA' : 'IP';
+
+  const currentRarity = rarityFromOvr(card.ovr);
+  const projectedRarity = rarityFromOvr(card.projectedOvr ?? card.ovr);
+
+  return (
+    <Shell>
+      <div className="grid gap-8 md:grid-cols-[380px_1fr]">
+        {/* ── LEFT COLUMN ── */}
+        <div className="space-y-5">
+          {/* Card image + identity */}
+          <div
+            className="overflow-hidden rounded-2xl border border-white/[0.06] bg-[#0e1117] p-5"
+            style={{ background: `radial-gradient(140% 80% at 50% 0%, ${accent}1a, #0e1117 65%)` }}
+          >
+            <p className="mb-3 text-[10px] font-bold uppercase tracking-widest text-sky-400/80">
+              Roster Update Prediction
+            </p>
+            <div className="flex items-start gap-4">
+              <img
+                src={card.imgSm}
+                alt={card.name}
+                className="h-[100px] w-auto flex-shrink-0 object-contain drop-shadow-[0_8px_20px_rgba(0,0,0,0.7)]"
+              />
+              <div className="min-w-0">
+                <h1 className="text-xl font-black leading-tight tracking-tight text-white">
+                  {card.name}
+                </h1>
+                <div className="mt-1.5 flex flex-wrap gap-1.5">
+                  <span className="rounded-full border border-sky-400/30 bg-sky-400/10 px-2 py-0.5 text-[10px] font-semibold text-sky-300">
+                    Live
+                  </span>
+                  <span className="rounded-full border border-white/10 bg-white/[0.05] px-2 py-0.5 text-[10px] font-semibold text-white/60">
+                    {card.team}
+                  </span>
+                  <span className="rounded-full border border-white/10 bg-white/[0.05] px-2 py-0.5 text-[10px] font-semibold text-white/60">
+                    {positions}
+                  </span>
+                </div>
+              </div>
+            </div>
+
+            {/* NEXT UPDATE OVR projection */}
+            <div className="mt-4 rounded-xl border border-white/[0.08] bg-black/20 p-4">
+              <p className="mb-3 text-[10px] font-bold uppercase tracking-widest text-white/35">
+                Next Update
+              </p>
+              <div className="flex items-center gap-3">
+                {/* Current OVR — always visible */}
+                <div className="flex flex-col items-center gap-1">
+                  <span className="text-[9px] font-bold uppercase tracking-widest text-white/30">Current</span>
+                  <RarityBadge rarity={currentRarity} ovr={card.ovr} size={64} />
+                </div>
+
+                <TrendIcon className={cn('h-6 w-6 flex-shrink-0 mx-1', ts.text)} />
+
+                {/* Projected OVR — locked for non-teaser free users */}
+                <div className="flex flex-col items-center gap-1">
+                  <span className="text-[9px] font-bold uppercase tracking-widest text-white/30">Projected</span>
+                  {canViewProjection ? (
+                    <RarityBadge rarity={projectedRarity} ovr={card.projectedOvr} size={64} />
+                  ) : (
+                    <div className="flex items-center justify-center rounded-full border border-white/10 bg-white/[0.04]" style={{ width: 64, height: 64 }}>
+                      <Lock className="h-5 w-5 text-white/25" />
+                    </div>
+                  )}
+                </div>
+
+                {/* Change badge */}
+                {canViewProjection && (
+                  <div className="ml-auto flex flex-col items-end gap-1.5">
+                    <span className={cn(
+                      'inline-flex items-center rounded-full px-3 py-1.5 text-lg font-black ring-1',
+                      ts.bg, ts.text, ts.ring,
+                    )}>
+                      {formatOvrChange(card.likelyChange)}
+                    </span>
+                    {hasRange && (
+                      <span className="text-[10px] text-white/35 text-right">
+                        up to {formatOvrChange(card.rangeChange)}<br/>
+                        ({Math.round(card.chanceOfRange * 100)}%)
+                      </span>
+                    )}
+                  </div>
+                )}
+              </div>
+              {sampleCount != null && canViewProjection && (
+                <p className="mt-3 text-[10px] text-white/30">
+                  Sample: {Math.round(sampleCount)} {sampleLabel} · Projected {formatDateShort(card.nextRuDate)}
+                </p>
+              )}
+            </div>
+          </div>
+
+          {canViewProjection ? (
+            <>
+              {/* Upgrades */}
+              {upgrades.length > 0 && (
+                <div>
+                  <p className="mb-2 text-[11px] font-bold uppercase tracking-widest text-emerald-400">
+                    Upgrades ({upgrades.length})
+                  </p>
+                  <div className="grid grid-cols-2 gap-2">
+                    {upgrades.map((a) => (
+                      <AttrCard key={a.key} attr={a} up={true} />
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Downgrades */}
+              {downgrades.length > 0 && (
+                <div>
+                  <p className="mb-2 text-[11px] font-bold uppercase tracking-widest text-rose-400">
+                    Downgrades ({downgrades.length})
+                  </p>
+                  <div className="grid grid-cols-2 gap-2">
+                    {downgrades.map((a) => (
+                      <AttrCard key={a.key} attr={a} up={false} />
+                    ))}
+                  </div>
+                </div>
+              )}
+
+              {/* Profit Info */}
+              <div className="rounded-xl border border-white/[0.06] bg-white/[0.02] p-4">
+                <p className="mb-4 text-base font-black text-sky-400">Profit Info</p>
+                <div className="space-y-2.5">
+                  <div className="flex items-center justify-between">
+                    <span className="text-sm text-white/50">Buy Now</span>
+                    <span className="flex items-center gap-1 text-sm font-bold text-white">
+                      <StubIcon size={13} /> {formatStubs(card.buyNow)}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span className="text-sm text-white/50">Sell Now</span>
+                    <span className="flex items-center gap-1 text-sm font-bold text-white">
+                      <StubIcon size={13} /> {formatStubs(card.sellNow)}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span className="text-sm text-white/50">Projected QS Value</span>
+                    <span className="flex items-center gap-1 text-sm font-bold text-sky-300">
+                      <StubIcon size={13} /> {formatStubs(card.projectedQuickSell)}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span className="text-sm text-white/50">Profit Per Card</span>
+                    <span className={cn('flex items-center gap-1 text-sm font-bold', profitUp ? 'text-emerald-400' : 'text-rose-400')}>
+                      <StubIcon size={13} /> {formatSignedStubs(card.profitPerCard)}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between">
+                    <span className="text-sm text-white/50">Profit Per 20</span>
+                    <span className={cn('flex items-center gap-1 text-sm font-bold', profitUp ? 'text-emerald-400' : 'text-rose-400')}>
+                      <StubIcon size={13} /> {formatSignedStubs(card.profitPerCard * 20)}
+                    </span>
+                  </div>
+                  <div className="flex items-center justify-between border-t border-white/[0.06] pt-2.5">
+                    <span className="text-sm text-white/50">ROI</span>
+                    <span className={cn('text-sm font-bold', profitUp ? 'text-emerald-400' : 'text-rose-400')}>
+                      {card.roiPct}%
+                    </span>
+                  </div>
+                </div>
+                {!card.hasStats && (
+                  <p className="mt-3 text-[10px] text-amber-400/70">Limited MLB data — held stable</p>
+                )}
+              </div>
+            </>
+          ) : (
+            /* Paywall CTA for non-subscribers */
+            <div className="rounded-2xl border border-violet-500/20 bg-violet-500/[0.04] p-7 text-center">
+              <div className="mx-auto mb-3 flex h-12 w-12 items-center justify-center rounded-xl bg-violet-500/15">
+                <Lock className="h-6 w-6 text-violet-400" />
+              </div>
+              <h3 className="mb-1.5 text-base font-black text-white">Projection data locked</h3>
+              <p className="mb-5 text-sm text-white/45">
+                Projected OVR changes, attribute upgrades, and profit analysis are part of Showcast Diamond Access.
+              </p>
+              <Link
+                href="/predictions"
+                className="inline-flex items-center gap-2 rounded-xl bg-violet-600 px-5 py-2.5 text-sm font-black text-white transition hover:bg-violet-500"
+              >
+                Get Season Pass
+              </Link>
+            </div>
+          )}
+        </div>
+
+        {/* ── RIGHT COLUMN ── */}
+        <div className="space-y-5">
+          {/* Season stats */}
+          {card.season && (
+            <StatSection title={`${season.fullYear} Season`}>
+              {card.isHitter
+                ? <HitterStatGrid s={card.season} />
+                : <PitcherStatGrid s={card.season} />}
+            </StatSection>
+          )}
+
+          {/* Platoon splits — same columns as season stats */}
+          {card.splitVsL && (
+            <StatSection title={card.isHitter ? 'vs. Left-Handed Pitching' : 'vs. Left-Handed Batters'}>
+              {card.isHitter
+                ? <HitterSplitGrid s={card.splitVsL} />
+                : <PitcherSplitGrid s={card.splitVsL} />}
+            </StatSection>
+          )}
+          {card.splitVsR && (
+            <StatSection title={card.isHitter ? 'vs. Right-Handed Pitching' : 'vs. Right-Handed Batters'}>
+              {card.isHitter
+                ? <HitterSplitGrid s={card.splitVsR} />
+                : <PitcherSplitGrid s={card.splitVsR} />}
+            </StatSection>
+          )}
+
+          {/* Last 15 */}
+          {card.last15 && (
+            <StatSection title="Last 15 Games">
+              {card.isHitter
+                ? <HitterStatGrid s={card.last15} />
+                : <PitcherStatGrid s={card.last15} />}
+            </StatSection>
+          )}
+
+          {/* Confidence / model note */}
+          <div className="rounded-xl border border-white/[0.05] bg-white/[0.01] px-4 py-3">
+            <div className="flex flex-wrap items-center gap-x-5 gap-y-1 text-xs text-white/35">
+              <span>
+                Confidence:{' '}
+                <span className={cn('font-semibold', {
+                  'text-emerald-400': card.confidence === 'high',
+                  'text-amber-400': card.confidence === 'medium',
+                  'text-white/40': card.confidence === 'low',
+                })}>
+                  {card.confidence}
+                </span>
+              </span>
+              {canViewProjection && <span>Model estimate: <span className="text-white/55 font-semibold">{card.projectedOvrExact.toFixed(1)}</span></span>}
+              <span>Stats as of <span className="text-white/55">{formatDateShort(card.statsFetchedAt)}</span></span>
+            </div>
+          </div>
+        </div>
+      </div>
+    </Shell>
+  );
+}
